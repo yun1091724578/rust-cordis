@@ -176,6 +176,17 @@ pub(crate) fn payload_of(err: &(dyn std::error::Error + 'static)) -> ErrorPayloa
             .with_category("authorization")
             .with_certainty("not_executed");
     }
+    if let Some(stream_err) = err.downcast_ref::<cordis_core::StreamError>() {
+        let certainty = match stream_err.kind {
+            cordis_core::StreamErrorKind::LifecycleUnavailable => "not_executed",
+            _ => "unknown",
+        };
+        return ErrorPayload::new(stream_err.message.clone())
+            .with_code(stream_err.code())
+            .with_category(stream_err.category())
+            .with_certainty(certainty)
+            .with_retry("unknown");
+    }
     err.downcast_ref::<CallFailure>()
         .map(|failure| failure.payload.clone())
         .unwrap_or_else(|| ErrorPayload::new(err.to_string()))
@@ -659,5 +670,24 @@ mod tests {
         assert_eq!(plain_payload.error, "plain error string");
         assert_eq!(plain_payload.code, "unknown");
         assert_eq!(plain_payload.category, "unknown");
+
+        let stream_cancel: cordis_core::Error = Box::new(cordis_core::StreamError::new(
+            cordis_core::StreamErrorKind::Cancelled,
+            "stream cancelled",
+        ));
+        let cancel_payload = payload_of(stream_cancel.as_ref());
+        assert_eq!(cancel_payload.error, "stream cancelled");
+        assert_eq!(cancel_payload.code, "cordis.stream.cancelled");
+        assert_eq!(cancel_payload.category, "cancel");
+        assert_eq!(cancel_payload.certainty, "unknown");
+
+        let stream_unavail: cordis_core::Error = Box::new(cordis_core::StreamError::new(
+            cordis_core::StreamErrorKind::LifecycleUnavailable,
+            "no active fiber",
+        ));
+        let unavail_payload = payload_of(stream_unavail.as_ref());
+        assert_eq!(unavail_payload.code, "cordis.stream.lifecycle_unavailable");
+        assert_eq!(unavail_payload.category, "lifecycle");
+        assert_eq!(unavail_payload.certainty, "not_executed");
     }
 }

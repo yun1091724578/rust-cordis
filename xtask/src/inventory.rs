@@ -499,10 +499,70 @@ const PUBLIC_ITEMS: &[PublicItem] = &[
         marker: "pub const STREAM_WINDOW",
     },
     PublicItem {
+        item: "StreamErrorKind",
+        kind: "enum",
+        source: "crates/core/src/stream.rs",
+        marker: "pub enum StreamErrorKind",
+    },
+    PublicItem {
+        item: "StreamError",
+        kind: "struct",
+        source: "crates/core/src/stream.rs",
+        marker: "pub struct StreamError",
+    },
+    PublicItem {
         item: "StreamSink::fail_error",
         kind: "fn",
         source: "crates/core/src/stream.rs",
         marker: "pub fn fail_error(",
+    },
+    PublicItem {
+        item: "StreamSink::fail_after_drain",
+        kind: "fn",
+        source: "crates/core/src/stream.rs",
+        marker: "pub fn fail_after_drain(",
+    },
+    PublicItem {
+        item: "EffectHandle",
+        kind: "struct",
+        source: "crates/core/src/fiber.rs",
+        marker: "pub struct EffectHandle",
+    },
+    PublicItem {
+        item: "Fiber::try_effect_handle",
+        kind: "fn",
+        source: "crates/core/src/fiber.rs",
+        marker: "pub fn try_effect_handle<",
+    },
+    PublicItem {
+        item: "Fiber::generation_cancel_token",
+        kind: "fn",
+        source: "crates/core/src/fiber.rs",
+        marker: "pub fn generation_cancel_token(&self) -> CancelToken",
+    },
+    PublicItem {
+        item: "Context::generation_cancel_token",
+        kind: "fn",
+        source: "crates/core/src/context.rs",
+        marker: "pub fn generation_cancel_token(&self) -> crate::CancelToken",
+    },
+    PublicItem {
+        item: "CancelToken::already_cancelled",
+        kind: "fn",
+        source: "crates/core/src/cancel.rs",
+        marker: "pub fn already_cancelled() -> Self",
+    },
+    PublicItem {
+        item: "CancelToken::child",
+        kind: "fn",
+        source: "crates/core/src/cancel.rs",
+        marker: "pub fn child(&self) -> Self",
+    },
+    PublicItem {
+        item: "CancelToken::link_all",
+        kind: "fn",
+        source: "crates/core/src/cancel.rs",
+        marker: "pub fn link_all<'a>(",
     },
     PublicItem {
         item: "host_api",
@@ -1677,7 +1737,7 @@ pub struct Q {
             42,
             "ABI 字段总数漂移"
         );
-        assert_eq!(PUBLIC_ITEMS.len(), 169, "受控公开入口数量漂移");
+        assert_eq!(PUBLIC_ITEMS.len(), 179, "受控公开入口数量漂移");
         assert_eq!(PAYLOADS.len(), 33, "载荷清单数量漂移");
     }
 

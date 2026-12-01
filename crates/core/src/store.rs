@@ -1158,7 +1158,18 @@ impl Store {
     /// 2. 该名字在自己的 `inject` 里但没解析到 → "不能读未就绪的必需服务"；
     /// 3. 走到无 fiber 的根 → "没有声明 inject 就不能读属性"；
     /// 4. 跨了隔离域边界 → 拒绝。
+    ///
+    /// 解析服务：先检查必需依赖声明，再沿当前隔离域逐级查 `committed`。
     pub fn resolve(&self, ctx: &Ctx, name: &str) -> std::result::Result<Dyn, ResolveError> {
+        self.resolve_with_owner(ctx, name).map(|(value, _)| value)
+    }
+
+    /// 解析服务并一并返回提供方 fiber 的 `(uid, plugin_name)`（供 T1 `TraceSink` 归因）。
+    pub(crate) fn resolve_with_owner(
+        &self,
+        ctx: &Ctx,
+        name: &str,
+    ) -> std::result::Result<(Dyn, Option<(u64, String)>), ResolveError> {
         let initial_fiber = match ctx.fiber_opt() {
             Some(fiber) => {
                 // 即使外部仍持有 `Arc<Fiber>`，已处置完（`FiberState::Disposed`）的陈旧上下文也必须 fail-closed；
@@ -1168,7 +1179,7 @@ impl Store {
                 }
                 if fiber.runtime.is_none() {
                     return self
-                        .try_get(ctx, name, false)
+                        .try_get_with_owner(ctx, name, false)
                         .ok_or_else(|| ResolveError::NoInject(name.into()));
                 }
                 fiber
@@ -1179,7 +1190,7 @@ impl Store {
                     return Err(ResolveError::Inactive(name.into()));
                 }
                 return self
-                    .try_get(ctx, name, false)
+                    .try_get_with_owner(ctx, name, false)
                     .ok_or_else(|| ResolveError::NoInject(name.into()));
             }
         };
@@ -1195,21 +1206,25 @@ impl Store {
             .collect();
         for hook in get_hooks {
             if let Some(value) = hook(ctx, name) {
-                return Ok(value);
+                return Ok((value, None));
             }
         }
         // 可选依赖不进入 committed 快照（不参与激活判定），因此不能按必需依赖
         // 的“声明处停住”逻辑处理：直接按全局服务表探测，缺席时回报 Inactive。
         if initial_fiber.declares_optional_inject(name) && !initial_fiber.declares_inject(name) {
             return self
-                .try_get(ctx, name, true)
+                .try_get_with_owner(ctx, name, true)
                 .ok_or_else(|| ResolveError::Inactive(name.into()));
         }
         let realm = self.realm_of(ctx, name);
         let mut fiber = initial_fiber;
         loop {
             if let Some(impl_) = fiber.committed(name, realm) {
-                return Ok(impl_.get());
+                let owner = impl_
+                    .fiber
+                    .upgrade()
+                    .map(|f| (f.uid(), f.name().to_string()));
+                return Ok((impl_.get(), owner));
             }
             if fiber.declares_inject(name) {
                 return Err(ResolveError::Inactive(name.into()));
@@ -1232,19 +1247,30 @@ impl Store {
 
     /// 宽容读：等价 JS 的 `ctx.get(name)`（`strict=false` 时不要求提供者 ACTIVE）。
     pub fn try_get(&self, ctx: &Ctx, name: &str, strict: bool) -> Option<Dyn> {
+        self.try_get_with_owner(ctx, name, strict)
+            .map(|(value, _)| value)
+    }
+
+    fn try_get_with_owner(
+        &self,
+        ctx: &Ctx,
+        name: &str,
+        strict: bool,
+    ) -> Option<(Dyn, Option<(u64, String)>)> {
         let realm = self.realm_of(ctx, name);
         let impl_ = self.impls.lock().unwrap().get(&realm).cloned()?;
+        let owner_fiber = impl_.fiber.upgrade();
         if strict {
-            let active = impl_
-                .fiber
-                .upgrade()
+            let active = owner_fiber
+                .as_ref()
                 .map(|f| f.state() == crate::fiber::FiberState::Active)
                 .unwrap_or(false);
             if !active {
                 return None;
             }
         }
-        Some(impl_.get())
+        let owner = owner_fiber.map(|f| (f.uid(), f.name().to_string()));
+        Some((impl_.get(), owner))
     }
 
     /// 注册一个服务实现。返回的 disposer 会**先等所有依赖者卸载完，再删自己的条目**

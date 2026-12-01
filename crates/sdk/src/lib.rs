@@ -76,6 +76,7 @@
 
 pub use cordis_abi as abi;
 pub use cordis_core as core;
+#[cfg(feature = "macros")]
 pub use cordis_macros::{config, events, plugin, service, service_impl};
 pub use serde;
 pub use serde_json;

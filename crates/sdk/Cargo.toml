@@ -14,10 +14,14 @@ description = "Cordis 插件 SDK 门面：typed 服务/事件/配置的过程宏
 name = "cordis"
 path = "src/lib.rs"
 
+[features]
+default = ["macros"]
+macros = ["dep:cordis-macros"]
+
 [dependencies]
 cordis-core = { workspace = true }
 cordis-abi = { workspace = true }
-cordis-macros = { workspace = true }
+cordis-macros = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

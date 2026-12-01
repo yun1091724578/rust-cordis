@@ -847,3 +847,242 @@ async fn call_iface_stream_async_failure_preserves_concrete_error_type() {
     assert_eq!(recovered.code, "E_ASYNC_FAIL");
     app.close().await;
 }
+
+#[tokio::test]
+async fn fail_after_drain_delivers_buffered_chunks_then_typed_error_and_reports_failed_outcome() {
+    let (sink, mut stream) = StreamSink::new(4);
+    let recorder = recorder(&sink);
+    assert_eq!(sink.send(json!("a")).await, PushOutcome::Sent);
+    assert_eq!(sink.send(json!("b")).await, PushOutcome::Sent);
+
+    let typed_err = StructuredStreamErr {
+        code: "E_MID_STREAM",
+        message: "mid-stream reset",
+    };
+    assert_eq!(sink.fail_after_drain(typed_err.clone()), PushOutcome::Sent);
+    assert_eq!(sink.send(json!("c")).await, PushOutcome::Gone);
+
+    // Observer immediately sees Failed (not Closed).
+    {
+        let finished = recorder.finished.lock().unwrap();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(
+            finished[0].0,
+            format!(
+                "{:?}",
+                StreamOutcome::Failed("mid-stream reset".to_string())
+            )
+        );
+    }
+
+    // Consumer drains all buffered items before observing Err(typed_err).
+    assert_eq!(stream.next().await.unwrap(), Some(json!("a")));
+    assert_eq!(stream.next().await.unwrap(), Some(json!("b")));
+    let err = stream
+        .next()
+        .await
+        .expect_err("buffered chunks drained; must deliver trailing error");
+    assert_eq!(err.downcast_ref::<StructuredStreamErr>(), Some(&typed_err));
+    // Subsequent poll still reports error, never silently turns into Ok(None).
+    assert!(stream.next().await.is_err());
+}
+
+#[tokio::test]
+async fn custom_stream_window_and_async_stream_precheck_and_t1_tracing() {
+    use cordis_core::{
+        current_correlation_id, scope_correlation, Outcome, StreamError, StreamErrorKind,
+        TraceRecord, TraceSink,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct CustomAsyncStreamSvc {
+        calls: Arc<AtomicUsize>,
+        observed_window: Arc<AtomicUsize>,
+        observed_cid: Arc<Mutex<Option<String>>>,
+    }
+
+    impl ExternService for CustomAsyncStreamSvc {
+        fn service(&self) -> &str {
+            "custom-stream@1"
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn methods(&self) -> Vec<String> {
+            vec!["value".into(), "stream".into()]
+        }
+        fn stream_window(&self) -> usize {
+            16
+        }
+        fn is_async_stream(&self) -> bool {
+            true
+        }
+        fn trace_native_calls(&self) -> bool {
+            true
+        }
+        fn call(
+            &self,
+            _caller_meta: Option<Config>,
+            _method: String,
+            _args: Config,
+        ) -> BoxFuture<Result<Config>> {
+            let observed_cid = self.observed_cid.clone();
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                *observed_cid.lock().unwrap() = current_correlation_id().map(|s| s.to_string());
+                Ok(json!("ok-val"))
+            })
+        }
+        fn call_stream(
+            &self,
+            _caller_meta: Option<Config>,
+            _method: String,
+            _args: Config,
+            sink: StreamSink,
+        ) -> BoxFuture<Result<()>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.observed_window.store(sink.window(), Ordering::SeqCst);
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                let _ = sink.send(json!(1)).await;
+                sink.close();
+                Ok(())
+            })
+        }
+    }
+
+    struct TraceCollector(Arc<Mutex<Vec<TraceRecord>>>);
+    impl TraceSink for TraceCollector {
+        fn record(&self, record: TraceRecord) {
+            self.0.lock().unwrap().push(record);
+        }
+    }
+
+    // 1. call_iface without TraceSink still captures scope_correlation across task spawn.
+    let app_no_trace = App::new();
+    let observed_cid = Arc::new(Mutex::new(None));
+    let svc_no_trace = Arc::new(CustomAsyncStreamSvc {
+        calls: Arc::new(AtomicUsize::new(0)),
+        observed_window: Arc::new(AtomicUsize::new(0)),
+        observed_cid: observed_cid.clone(),
+    });
+    app_no_trace
+        .root
+        .provide_iface("custom-stream@1", svc_no_trace)
+        .unwrap();
+    #[allow(clippy::async_yields_async)]
+    let fut = scope_correlation("cid-from-scope", async {
+        app_no_trace
+            .root
+            .call_iface("custom-stream@1", 1, "value", json!({}))
+    })
+    .await;
+    // Polled OUTSIDE scope_correlation on a spawned task: correlation_id must still be captured!
+    let res = tokio::spawn(fut).await.unwrap().unwrap();
+    assert_eq!(res, json!("ok-val"));
+    assert_eq!(
+        observed_cid.lock().unwrap().as_deref(),
+        Some("cid-from-scope")
+    );
+    app_no_trace.close().await;
+
+    // 2. Custom stream_window, T1 TraceRecord emission, and pre-check rejecting disposed caller fiber.
+    let app = App::new();
+    let traces = Arc::new(Mutex::new(Vec::new()));
+    assert!(app.set_trace_sink(Arc::new(TraceCollector(traces.clone()))));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed_window = Arc::new(AtomicUsize::new(0));
+    let svc = Arc::new(CustomAsyncStreamSvc {
+        calls: calls.clone(),
+        observed_window: observed_window.clone(),
+        observed_cid: Arc::new(Mutex::new(None)),
+    });
+    app.root.provide_iface("custom-stream@1", svc).unwrap();
+
+    let mut st = app
+        .root
+        .call_iface_stream("custom-stream@1", 1, "stream", json!({}))
+        .expect("stream open");
+    assert_eq!(observed_window.load(Ordering::SeqCst), 16);
+    assert_eq!(st.next().await.unwrap(), Some(json!(1)));
+    assert_eq!(st.next().await.unwrap(), None);
+    let _ = app
+        .root
+        .call_iface("custom-stream@1", 1, "value", json!({}))
+        .await
+        .unwrap();
+
+    // Give spawned stream task a tick to finish recording trace.
+    tokio::task::yield_now().await;
+    {
+        let list = traces.lock().unwrap();
+        assert!(
+            list.iter()
+                .any(|r| &*r.name == "custom-stream@1.stream" && r.outcome == Outcome::Ok),
+            "T1 call_iface_stream must emit TraceRecord: {list:?}"
+        );
+        assert!(
+            list.iter()
+                .any(|r| &*r.name == "custom-stream@1.value" && r.outcome == Outcome::Ok),
+            "T1 call_iface must emit TraceRecord: {list:?}"
+        );
+    }
+
+    // 3. Disposing caller fiber before call_iface_stream must fail BEFORE invoking call_stream!
+    let calls_before = calls.load(Ordering::SeqCst);
+    let caller_ctx_slot: Arc<Mutex<Option<Ctx>>> = Arc::new(Mutex::new(None));
+    let slot_in = caller_ctx_slot.clone();
+    let caller_fiber = app
+        .plugin(
+            plugin_fn(
+                "disposed-caller",
+                Inject::of(&["custom-stream@1"]),
+                move |ctx: Ctx, _| {
+                    let slot_in = slot_in.clone();
+                    Box::pin(async move {
+                        *slot_in.lock().unwrap() = Some(ctx);
+                        Ok(())
+                    })
+                },
+            ),
+            Config::Null,
+        )
+        .await
+        .unwrap();
+    let caller_ctx = caller_ctx_slot.lock().unwrap().clone().unwrap();
+    caller_fiber.dispose().await;
+    assert!(caller_ctx
+        .call_iface_stream("custom-stream@1", 1, "stream", json!({}))
+        .is_err());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        calls_before,
+        "disposed caller must never trigger call_stream side effects"
+    );
+
+    // 4. AsyncStream cancel emits structured StreamError (not untyped plain string).
+    let slow_app = app_with(
+        "slow-structured",
+        Arc::new(SlowProvider {
+            started: Arc::new(AtomicBool::new(false)),
+            side_effect: Arc::new(AtomicBool::new(false)),
+        }),
+    )
+    .await;
+    let mut slow_stream = slow_app
+        .root
+        .call_iface_stream("svc", 1, "slow", json!([]))
+        .unwrap();
+    slow_app.close().await;
+    let cancel_err = slow_stream
+        .next()
+        .await
+        .expect_err("App::close must fail active stream");
+    let se = cancel_err
+        .downcast_ref::<StreamError>()
+        .expect("kernel stream cancel must carry structured StreamError");
+    assert_eq!(se.kind, StreamErrorKind::Cancelled);
+    assert_eq!(se.code(), "cordis.stream.cancelled");
+
+    app.close().await;
+}

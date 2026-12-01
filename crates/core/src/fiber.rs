@@ -143,6 +143,9 @@ pub enum UpdateOutcome {
 struct EffectGate {
     closed: bool,
     in_flight: usize,
+    /// 绑定当前装载代次的取消令牌：每次 `mark_effects_closed`（卸载/失败/重启/处置）时取消，
+    /// 下一代 `open_effects` 时签发新令牌，供上层服务无副作用地绑定代次生命周期。
+    generation_cancel: CancelToken,
 }
 
 /// 恢复栈里的一条登记。`id` 让手动 `run` 的句柄能把槽位摘掉，而不是留下空壳。
@@ -151,9 +154,12 @@ struct EffectEntry {
     cell: Arc<Mutex<Option<Disposable>>>,
 }
 
-/// 内部 effect 句柄：公开面仍然是 [`Disposable`]，另外允许 fiber 生命周期
-/// **只摘除登记而不执行恢复动作**（子 fiber 清理完成时用；递归 dispose 会自锁）。
-struct EffectHandle {
+/// 可同步摘除的 effect 句柄。
+///
+/// 与 [`Disposable`] 的区别：除常规 `run().await` / `into_disposable()` 释放路径外，
+/// 还提供同步、零运行时依赖的 [`EffectHandle::detach`]——仅从 fiber 恢复栈摘除登记、
+/// 不执行 disposer，可在 `Drop` 中安全调用，彻底消除手动 `Waker::noop()` poll hack。
+pub struct EffectHandle {
     disposable: Disposable,
     owner: Weak<Fiber>,
     id: u64,
@@ -790,10 +796,31 @@ impl std::future::Future for ScopedTaskFuture {
 }
 
 impl EffectHandle {
-    fn detach(self) {
+    /// 同步从所属 fiber 恢复栈中摘除本条登记，**不执行**内层 disposer。
+    ///
+    /// 零 async / 零运行时依赖，可直接在 `Drop` 中安全调用。
+    pub fn detach(self) {
         if let Some(owner) = self.owner.upgrade() {
             owner.remove_effect(self.id);
         }
+    }
+
+    /// 转为标准 [`Disposable`]（调用 `.run().await` 时先摘除登记再执行释放动作）。
+    pub fn into_disposable(self) -> Disposable {
+        self.disposable
+    }
+
+    /// 摘除登记并执行内层释放动作。
+    pub async fn run(self) {
+        self.disposable.run().await;
+    }
+}
+
+impl std::fmt::Debug for EffectHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EffectHandle")
+            .field("id", &self.id)
+            .finish()
     }
 }
 
@@ -1000,6 +1027,7 @@ impl Fiber {
             effect_gate: Mutex::new(EffectGate {
                 closed: false,
                 in_flight: 0,
+                generation_cancel: CancelToken::new(),
             }),
             effect_notify: tokio::sync::Notify::new(),
             native_tasks: Mutex::new(HashMap::new()),
@@ -1092,6 +1120,7 @@ impl Fiber {
             effect_gate: Mutex::new(EffectGate {
                 closed: false,
                 in_flight: 0,
+                generation_cancel: CancelToken::new(),
             }),
             effect_notify: tokio::sync::Notify::new(),
             native_tasks: Mutex::new(HashMap::new()),
@@ -2126,6 +2155,71 @@ impl Fiber {
             .map(|handle| handle.disposable)
     }
 
+    /// [`Fiber::try_effect`] 的句柄版本：返回支持同步 [`EffectHandle::detach`] 的登记句柄。
+    pub fn try_effect_handle<F>(self: &Arc<Self>, setup: F) -> Result<EffectHandle>
+    where
+        F: FnOnce(Ctx) -> Disposable + Send + 'static,
+    {
+        self.try_effect_registered(setup)
+    }
+
+    /// 返回绑定到本 fiber **当前装载代次**的 [`CancelToken`]。
+    ///
+    /// - 所属 fiber 卸载、装载失败、`restart()` 或 `dispose()` / `App::close()` 时该令牌立即取消；
+    /// - 若本 fiber 已经处于非活跃 / 已处置 / 闸门关闭态，立即返回已取消的令牌（fail-closed）；
+    /// - 不向恢复栈写入任何 effect 条目，零泄漏、无需在 `Drop` 中反注册。
+    pub fn generation_cancel_token(&self) -> CancelToken {
+        let gate = self
+            .effect_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if gate.closed
+            || self.is_disposed()
+            || matches!(
+                self.state(),
+                FiberState::Disposed | FiberState::Unloading | FiberState::Failed
+            )
+        {
+            if gate.generation_cancel.is_cancelled() {
+                gate.generation_cancel.clone()
+            } else {
+                CancelToken::already_cancelled()
+            }
+        } else {
+            gate.generation_cancel.clone()
+        }
+    }
+
+    /// 检查本 fiber 当前是否处于可接纳原生后台任务的状态（不改变任何状态，不抛 panic）。
+    pub(crate) fn can_spawn_native_task(&self) -> bool {
+        let gate = self
+            .effect_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !gate.closed
+            && !self.is_disposed()
+            && !matches!(
+                self.state(),
+                FiberState::Disposed | FiberState::Unloading | FiberState::Failed
+            )
+    }
+
+    /// 同步兜底取消：用于 `App` 未显式调用 `close().await` 直接被 `Drop` 时，
+    /// 立刻关闭闸门、取消当前代次令牌以及所有受管原生后台任务令牌。
+    pub(crate) fn cancel_on_drop(&self) {
+        self.mark_effects_closed();
+        let tokens: Vec<CancelToken> = {
+            let table = self
+                .native_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            table.values().map(|slot| slot.cancel.clone()).collect()
+        };
+        for token in tokens {
+            token.cancel();
+        }
+    }
+
     /// [`Fiber::try_effect`] 的登记版本：除公开句柄外还返回可摘除的内部登记。
     fn try_effect_registered<F>(self: &Arc<Self>, setup: F) -> Result<EffectHandle>
     where
@@ -2158,9 +2252,17 @@ impl Fiber {
         Ok(EffectRegistration { fiber: self })
     }
 
-    /// 同步关闭 effect 闸门；关闭后 `begin_effect` 一律拒绝新登记。
+    /// 同步关闭 effect 闸门并取消当前代次令牌；关闭后 `begin_effect` 一律拒绝新登记。
     fn mark_effects_closed(&self) {
-        self.effect_gate.lock().unwrap().closed = true;
+        let token = {
+            let mut gate = self
+                .effect_gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            gate.closed = true;
+            gate.generation_cancel.clone()
+        };
+        token.cancel();
     }
 
     /// 关闭 effect 闸门并等待所有**已经通过闸门**的 setup 完成。
@@ -2191,6 +2293,9 @@ impl Fiber {
             return false;
         }
         gate.closed = false;
+        if gate.generation_cancel.is_cancelled() {
+            gate.generation_cancel = CancelToken::new();
+        }
         true
     }
 
@@ -2212,7 +2317,10 @@ impl Fiber {
     /// 从恢复栈里摘掉一条登记。手动释放的常见形态是"最后注册、先释放"，
     /// 因此先试 O(1) 的队尾弹出；乱序释放才退化为线性扫描。
     fn remove_effect(&self, id: u64) {
-        let mut list = self.disposables.lock().unwrap();
+        let mut list = self
+            .disposables
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if list.last().is_some_and(|entry| entry.id == id) {
             list.pop();
         } else {

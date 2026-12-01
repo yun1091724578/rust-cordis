@@ -156,6 +156,7 @@ struct RootKeepalive {
 
 impl Drop for RootKeepalive {
     fn drop(&mut self) {
+        self._fiber.cancel_on_drop();
         self.store.clear_hooks();
     }
 }
@@ -621,13 +622,12 @@ impl Context {
         // ADR 0009 要求“未安装 sink 只多一次原子读”。
         let traced = self.store.has_trace_sink();
         let started = std::time::Instant::now();
-        let correlation_id = if traced || self.correlation_id.is_some() {
-            self.correlation_id
-                .clone()
-                .or_else(crate::trace::current_correlation_id)
-        } else {
-            None
-        };
+        // 无论是否安装 `TraceSink`，一律按 `ctx.correlation_id > current_correlation_id()`
+        // 捕获调用点关联标识，与 `call_iface_stream` 保持完全一致，防止跨任务移动 future 时丢失。
+        let correlation_id = self
+            .correlation_id
+            .clone()
+            .or_else(crate::trace::current_correlation_id);
         // 宿主方法白名单准入：最先执行，不依赖 `TraceSink`，拒绝时不暴露服务/方法存在性，
         // 也不执行提供者代码（certainty = not_executed）。
         if self.store.has_call_auth_hook() {
@@ -656,8 +656,8 @@ impl Context {
                     crate::fiber::UID_ROOT
                 }
             });
-        let (iface, caller_meta) = match self.iface_target(service) {
-            Ok(pair) => pair,
+        let (iface, caller_meta, callee_owner) = match self.iface_target_with_owner(service) {
+            Ok(triple) => triple,
             Err(err) => {
                 if traced {
                     self.store.record_trace(crate::trace::failed(
@@ -692,7 +692,36 @@ impl Context {
                 }
                 return Err(err);
             }
-            iface.call(caller_meta, trace_method, args).await
+            let record_native = traced && iface.trace_native_calls();
+            let result = iface.call(caller_meta, trace_method.clone(), args).await;
+            if record_native {
+                let corr = check_correlation.or_else(crate::trace::current_correlation_id);
+                let (callee_uid, callee_plugin) =
+                    callee_owner.unwrap_or_else(|| (0, trace_service.clone()));
+                let outcome = match &result {
+                    Ok(_) => crate::trace::Outcome::Ok,
+                    Err(err) => {
+                        let code = err
+                            .downcast_ref::<crate::StreamError>()
+                            .map(crate::StreamError::code)
+                            .unwrap_or("iface_error");
+                        crate::trace::Outcome::Err(code.into())
+                    }
+                };
+                store.record_trace(crate::trace::TraceRecord {
+                    ts_ms: crate::trace::now_ms(),
+                    name: format!("{trace_service}.{trace_method}").into_boxed_str(),
+                    call_id: 0,
+                    parent_call_id: 0,
+                    caller_uid,
+                    callee_uid,
+                    callee_plugin: callee_plugin.into_boxed_str(),
+                    correlation_id: corr,
+                    elapsed: started.elapsed(),
+                    outcome,
+                });
+            }
+            result
         });
         if traced || correlation_id.is_some() {
             crate::trace::scope_caller(future, caller_uid, correlation_id)
@@ -747,8 +776,8 @@ impl Context {
                     crate::fiber::UID_ROOT
                 }
             });
-        let (iface, caller_meta) = match self.iface_target(service) {
-            Ok(pair) => pair,
+        let (iface, caller_meta, callee_owner) = match self.iface_target_with_owner(service) {
+            Ok(triple) => triple,
             Err(err) => {
                 if traced {
                     self.store.record_trace(crate::trace::failed(
@@ -776,7 +805,41 @@ impl Context {
             }
             return Err(err);
         }
-        let (sink, mut stream) = crate::StreamSink::new(crate::STREAM_WINDOW);
+        // 异步流服务先验宿主托管能力：在首次 poll 触发业务副作用之前校验调用方 fiber 与 Tokio 运行时，
+        // 彻底避免“无法托管后台任务却已发出外部请求”。
+        if iface.is_async_stream() {
+            let lifecycle_err = if tokio::runtime::Handle::try_current().is_err() {
+                Some(crate::StreamError::new(
+                    crate::StreamErrorKind::LifecycleUnavailable,
+                    "异步流式调用必须在 Tokio 运行时内发起",
+                ))
+            } else {
+                match self.fiber_opt() {
+                    Some(fiber) if fiber.can_spawn_native_task() => None,
+                    _ => Some(crate::StreamError::new(
+                        crate::StreamErrorKind::LifecycleUnavailable,
+                        "当前上下文没有活跃可托管的 fiber：无法将异步流后台任务纳入生命周期",
+                    )),
+                }
+            };
+            if let Some(err) = lifecycle_err {
+                if traced {
+                    self.store.record_trace(crate::trace::failed(
+                        format!("{service}.{method}"),
+                        caller_uid,
+                        correlation_id,
+                        service,
+                        err.code(),
+                        started,
+                    ));
+                }
+                return Err(Box::new(err));
+            }
+        }
+        let record_native = traced && iface.trace_native_calls();
+        let (callee_uid, callee_plugin) = callee_owner.unwrap_or_else(|| (0, service.to_string()));
+        let trace_name = format!("{service}.{method}");
+        let (sink, mut stream) = crate::StreamSink::new(iface.stream_window());
         let mut future: BoxFuture<Result<()>> = {
             let _caller_guard = crate::trace::enter_caller_uid(caller_uid);
             let _guard = correlation_id
@@ -789,7 +852,7 @@ impl Context {
             || caller_uid != crate::fiber::UID_ROOT
             || crate::trace::current_caller_uid() != caller_uid
         {
-            future = crate::trace::scope_caller(future, caller_uid, correlation_id);
+            future = crate::trace::scope_caller(future, caller_uid, correlation_id.clone());
         }
         // 提供者的前半段要**现在就跑到第一个挂起点**：同步实现的提供者（含一切跨 ABI 的）
         // 在这一步就把窗口填满；真异步的提供者交给运行时继续跑——消费者于是可以立刻
@@ -797,63 +860,212 @@ impl Context {
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         match future.as_mut().poll(&mut cx) {
-            std::task::Poll::Ready(Ok(())) => Ok(stream),
+            std::task::Poll::Ready(Ok(())) => {
+                if record_native {
+                    let outcome = if sink.is_failed() {
+                        crate::trace::Outcome::Err("stream_failed".into())
+                    } else {
+                        crate::trace::Outcome::Ok
+                    };
+                    self.store.record_trace(crate::trace::TraceRecord {
+                        ts_ms: crate::trace::now_ms(),
+                        name: trace_name.into_boxed_str(),
+                        call_id: 0,
+                        parent_call_id: 0,
+                        caller_uid,
+                        callee_uid,
+                        callee_plugin: callee_plugin.into_boxed_str(),
+                        correlation_id,
+                        elapsed: started.elapsed(),
+                        outcome,
+                    });
+                }
+                Ok(stream)
+            }
             // 同步失败：当场报错（流本身随 `stream` 的丢弃一起收场）。
-            std::task::Poll::Ready(Err(err)) => Err(err),
+            std::task::Poll::Ready(Err(err)) => {
+                if record_native {
+                    let code = err
+                        .downcast_ref::<crate::StreamError>()
+                        .map(crate::StreamError::code)
+                        .unwrap_or("iface_error");
+                    self.store.record_trace(crate::trace::TraceRecord {
+                        ts_ms: crate::trace::now_ms(),
+                        name: trace_name.into_boxed_str(),
+                        call_id: 0,
+                        parent_call_id: 0,
+                        caller_uid,
+                        callee_uid,
+                        callee_plugin: callee_plugin.into_boxed_str(),
+                        correlation_id,
+                        elapsed: started.elapsed(),
+                        outcome: crate::trace::Outcome::Err(code.into()),
+                    });
+                }
+                Err(err)
+            }
             std::task::Poll::Pending => {
                 let Some(fiber) = self.fiber_opt() else {
-                    sink.fail(
+                    let err = crate::StreamError::new(
+                        crate::StreamErrorKind::LifecycleUnavailable,
                         "提供者的流式实现还没就绪，而当前上下文没有绑定 fiber：\
                          无法把后台任务纳入生命周期",
                     );
+                    if record_native {
+                        self.store.record_trace(crate::trace::TraceRecord {
+                            ts_ms: crate::trace::now_ms(),
+                            name: trace_name.into_boxed_str(),
+                            call_id: 0,
+                            parent_call_id: 0,
+                            caller_uid,
+                            callee_uid,
+                            callee_plugin: callee_plugin.into_boxed_str(),
+                            correlation_id,
+                            elapsed: started.elapsed(),
+                            outcome: crate::trace::Outcome::Err(err.code().into()),
+                        });
+                    }
+                    sink.fail_error(err);
                     return Ok(stream);
                 };
                 let cancel = crate::CancelToken::new();
                 let task_cancel = cancel.clone();
                 let task_sink = sink.clone();
+                struct StreamTraceContext {
+                    store: Arc<Store>,
+                    name: String,
+                    caller_uid: u64,
+                    callee_uid: u64,
+                    callee_plugin: String,
+                    correlation_id: Option<Arc<str>>,
+                    started: std::time::Instant,
+                }
+                let trace_ctx = if record_native {
+                    Some(StreamTraceContext {
+                        store: self.store.clone(),
+                        name: trace_name.clone(),
+                        caller_uid,
+                        callee_uid,
+                        callee_plugin: callee_plugin.clone(),
+                        correlation_id: correlation_id.clone(),
+                        started,
+                    })
+                } else {
+                    None
+                };
                 // 提供者任务归属于**调用点 fiber**：
                 // - 丢弃流 ⇒ `AsyncStream::drop` 发取消，不再让它跑副作用；
                 // - `App::close` / 卸载 ⇒ `Fiber::dispose_native_tasks` 取消并等待；
-                // - future 在后台任务中 panic ⇒ 守卫自动 `fail` 流，避免静默变成 `Ok(None)` EOF。
+                // - future 在后台任务中 panic ⇒ 守卫自动 `fail_error(StreamError::TaskAborted)`，避免静默变成 `Ok(None)` EOF。
                 if let Err(err) = fiber.spawn_native_task(cancel.clone(), async move {
                     struct StreamTaskPanicGuard {
                         sink: crate::StreamSink,
                         settled: bool,
+                        trace_ctx: Option<StreamTraceContext>,
+                    }
+                    impl StreamTaskPanicGuard {
+                        fn record(&mut self, outcome: crate::trace::Outcome) {
+                            if let Some(ctx) = self.trace_ctx.take() {
+                                ctx.store.record_trace(crate::trace::TraceRecord {
+                                    ts_ms: crate::trace::now_ms(),
+                                    name: ctx.name.into_boxed_str(),
+                                    call_id: 0,
+                                    parent_call_id: 0,
+                                    caller_uid: ctx.caller_uid,
+                                    callee_uid: ctx.callee_uid,
+                                    callee_plugin: ctx.callee_plugin.into_boxed_str(),
+                                    correlation_id: ctx.correlation_id,
+                                    elapsed: ctx.started.elapsed(),
+                                    outcome,
+                                });
+                            }
+                        }
                     }
                     impl Drop for StreamTaskPanicGuard {
                         fn drop(&mut self) {
-                            if !self.settled && !self.sink.is_finished() {
-                                self.sink.fail("流式服务执行异常终止（panic 或任务被中止）");
+                            if !self.settled {
+                                let err = crate::StreamError::new(
+                                    crate::StreamErrorKind::TaskAborted,
+                                    "流式服务执行异常终止（panic 或任务被中止）",
+                                );
+                                self.record(crate::trace::Outcome::Err(err.code().into()));
+                                if !self.sink.is_finished() {
+                                    self.sink.fail_error(err);
+                                }
                             }
                         }
                     }
                     let mut guard = StreamTaskPanicGuard {
                         sink: task_sink.clone(),
                         settled: false,
+                        trace_ctx,
                     };
                     // 取消是**已经发生的事实**时必须先结算：`select!` 默认随机轮询，
                     // 取消与结果同时就绪时可能先跑业务 future，让已经丢弃的流继续
                     // 执行副作用。先同步检查一次，再让 select 的取消分支固定优先。
                     if task_cancel.is_cancelled() {
-                        task_sink.fail("流式调用已取消：调用方或生命周期已关闭");
+                        let err = crate::StreamError::new(
+                            crate::StreamErrorKind::Cancelled,
+                            "流式调用已取消：调用方或生命周期已关闭",
+                        );
+                        guard.record(crate::trace::Outcome::Err(err.code().into()));
+                        task_sink.fail_error(err);
                         guard.settled = true;
                         return;
                     }
                     tokio::select! {
                         biased;
                         _ = task_cancel.cancelled() => {
-                            task_sink.fail("流式调用已取消：调用方或生命周期已关闭");
+                            let err = crate::StreamError::new(
+                                crate::StreamErrorKind::Cancelled,
+                                "流式调用已取消：调用方或生命周期已关闭",
+                            );
+                            guard.record(crate::trace::Outcome::Err(err.code().into()));
+                            task_sink.fail_error(err);
                             guard.settled = true;
                         }
                         result = future => {
-                            if let Err(err) = result {
-                                task_sink.fail_error(err);
+                            match result {
+                                Ok(()) => {
+                                    let outcome = if task_sink.is_failed() {
+                                        crate::trace::Outcome::Err("stream_failed".into())
+                                    } else {
+                                        crate::trace::Outcome::Ok
+                                    };
+                                    guard.record(outcome);
+                                }
+                                Err(err) => {
+                                    let code = err
+                                        .downcast_ref::<crate::StreamError>()
+                                        .map(crate::StreamError::code)
+                                        .unwrap_or("iface_error");
+                                    guard.record(crate::trace::Outcome::Err(code.into()));
+                                    task_sink.fail_error(err);
+                                }
                             }
                             guard.settled = true;
                         }
                     }
                 }) {
-                    sink.fail(format!("流式调用无法绑定到生命周期: {err}"));
+                    let stream_err = crate::StreamError::new(
+                        crate::StreamErrorKind::LifecycleUnavailable,
+                        format!("流式调用无法绑定到生命周期: {err}"),
+                    );
+                    if record_native {
+                        self.store.record_trace(crate::trace::TraceRecord {
+                            ts_ms: crate::trace::now_ms(),
+                            name: trace_name.into_boxed_str(),
+                            call_id: 0,
+                            parent_call_id: 0,
+                            caller_uid,
+                            callee_uid,
+                            callee_plugin: callee_plugin.into_boxed_str(),
+                            correlation_id,
+                            elapsed: started.elapsed(),
+                            outcome: crate::trace::Outcome::Err(stream_err.code().into()),
+                        });
+                    }
+                    sink.fail_error(stream_err);
                     return Ok(stream);
                 }
                 stream.attach_cancel(cancel);
@@ -862,15 +1074,20 @@ impl Context {
         }
     }
 
-    /// 解析一个可调用服务，并算出**调用点**的合并元数据。
+    /// 解析一个可调用服务，并算出**调用点**的合并元数据及提供方 fiber 身份。
     ///
     /// `call_iface` 与 `call_iface_stream` 共用这一条解析链，于是两者的失败面
     /// 完全一致（同一句话解释"为什么调用不了"）。
-    fn iface_target(
+    #[allow(clippy::type_complexity)]
+    fn iface_target_with_owner(
         self: &Ctx,
         service: &str,
-    ) -> Result<(Arc<dyn crate::ExternService>, Option<Config>)> {
-        let value = self.require(service)?;
+    ) -> Result<(
+        Arc<dyn crate::ExternService>,
+        Option<Config>,
+        Option<(u64, String)>,
+    )> {
+        let (value, owner) = self.store.resolve_with_owner(self, service)?;
         let Some(iface) = value.adapter() else {
             return Err(format!(
                 "service \"{service}\" 不是可调用接口：它既不是 ctx.provide_iface() 注册的接口，\
@@ -883,7 +1100,7 @@ impl Context {
         // 在调用点上算（而不是注册时）是语义的一部分：同一条链上的两次调用
         // 可以带不同的 use-site 元数据，谁也不需要被重启。
         let caller_meta = self.resolve_caller_meta(service);
-        Ok((iface, caller_meta))
+        Ok((iface, caller_meta, owner))
     }
 
     /// 版本与方法的逐层校验（`call_iface` / `call_iface_stream` 共用一条判据）。
@@ -1096,6 +1313,15 @@ impl Context {
         F: FnOnce(Ctx) -> Disposable + Send + 'static,
     {
         self.fiber().effect(setup)
+    }
+
+    /// 返回绑定到本上下文所属 fiber **当前装载代次**的 [`crate::CancelToken`]。
+    ///
+    /// 若本上下文没有活跃 fiber（或所属 fiber 正在卸载/已处置），立即返回已取消的令牌。
+    pub fn generation_cancel_token(&self) -> crate::CancelToken {
+        self.fiber_opt()
+            .map(|fiber| fiber.generation_cancel_token())
+            .unwrap_or_else(crate::CancelToken::already_cancelled)
     }
 
     /// 在本上下文所属 fiber 的生命周期内启动一条受管后台任务。

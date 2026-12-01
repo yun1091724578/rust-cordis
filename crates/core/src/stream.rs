@@ -38,6 +38,67 @@ use crate::{CancelToken, Result};
 /// 窗口：缓冲里最多这么多块（ADR 0001 §5 的验收口径就是 4）。
 pub const STREAM_WINDOW: usize = 4;
 
+/// 内核流式通道产生的结构化错误分类。
+///
+/// 不依赖 `cordis-abi`，由宿主层（`cordis-host::payload_of`）或上层消费者映射为
+/// ADR 0004 `ErrorPayload`，消除流取消/异常终止/生命周期关闭退化为非结构化纯文本的问题。
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StreamErrorKind {
+    /// 调用方离场（丢弃流）或所属生命周期取消了在飞流任务。
+    Cancelled,
+    /// 提供者流式任务在运行期间 panic 或被运行时中止。
+    TaskAborted,
+    /// 当前上下文没有活跃可托管的 fiber 或 Tokio 运行时，无法启动异步流。
+    LifecycleUnavailable,
+    /// 提供者的单值结果送达之前，流已被提前收尾或消费者离场。
+    ClosedBeforeDelivery,
+}
+
+/// 内核流式通道的结构化错误。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct StreamError {
+    pub kind: StreamErrorKind,
+    pub message: String,
+}
+
+impl StreamError {
+    pub fn new(kind: StreamErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    /// 稳定的机器可读错误码。
+    pub fn code(&self) -> &'static str {
+        match self.kind {
+            StreamErrorKind::Cancelled => "cordis.stream.cancelled",
+            StreamErrorKind::TaskAborted => "cordis.stream.task_aborted",
+            StreamErrorKind::LifecycleUnavailable => "cordis.stream.lifecycle_unavailable",
+            StreamErrorKind::ClosedBeforeDelivery => "cordis.stream.closed_before_delivery",
+        }
+    }
+
+    /// 对应的 ADR 0004 错误类别名。
+    pub fn category(&self) -> &'static str {
+        match self.kind {
+            StreamErrorKind::Cancelled => "cancel",
+            StreamErrorKind::TaskAborted => "unknown",
+            StreamErrorKind::LifecycleUnavailable => "lifecycle",
+            StreamErrorKind::ClosedBeforeDelivery => "protocol",
+        }
+    }
+}
+
+impl std::fmt::Display for StreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for StreamError {}
+
 /// 一次推送的结局。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PushOutcome {
@@ -116,8 +177,10 @@ impl StreamFault {
 
 struct Life {
     outcome: Option<StreamOutcome>,
-    /// 失败/放弃时给消费者看的错误（保留首次读取的具体错误类型）。
+    /// 立即失败/放弃时给消费者看的错误（抢占并丢弃缓冲）。
     fault: Option<StreamFault>,
+    /// 排空全部已缓冲块（及 `trailing`）后再交付的终态错误（由 `fail_after_drain` 写入）。
+    trailing_fault: Option<StreamFault>,
     /// 窗口已满时随 `close_with` 附带的最后一件值（流同时进入 `Closed`，不再接受新块）。
     trailing: Option<Value>,
     /// 等待中的 credit 回调 id（"满了 ⇒ 记下它 ⇒ 每取走一块唤醒一个"）。
@@ -135,6 +198,7 @@ impl StreamState {
             life.outcome = Some(outcome.clone());
             if fault.is_some() {
                 life.fault = fault;
+                life.trailing_fault = None;
                 life.trailing = None;
             }
             life.waiting.drain(..).collect::<Vec<_>>()
@@ -148,8 +212,34 @@ impl StreamState {
         true
     }
 
+    /// 排空式失败收尾（恰好一次）：保留已入队缓冲供消费者顺序读完，随后交付 `trailing_fault`；
+    /// 对 observer 立即报告 `StreamOutcome::Failed` 并拒绝后续推送。
+    fn finish_after_drain(&self, outcome: StreamOutcome, trailing_fault: StreamFault) -> bool {
+        let waiting = {
+            let mut life = self.life.lock().unwrap();
+            if life.outcome.is_some() {
+                return false;
+            }
+            life.outcome = Some(outcome.clone());
+            life.trailing_fault = Some(trailing_fault);
+            life.waiting.drain(..).collect::<Vec<_>>()
+        };
+        self.done.send_replace(true);
+        if let Some(observer) = self.observer.get() {
+            observer.finished(&outcome, waiting);
+        }
+        true
+    }
+
     fn is_finished(&self) -> bool {
         self.life.lock().unwrap().outcome.is_some()
+    }
+
+    fn is_failed(&self) -> bool {
+        matches!(
+            self.life.lock().unwrap().outcome,
+            Some(StreamOutcome::Failed(_))
+        )
     }
 
     fn take_fault(&self) -> Option<crate::Error> {
@@ -159,6 +249,14 @@ impl StreamState {
             .fault
             .as_mut()
             .map(StreamFault::take)
+    }
+
+    fn take_end_fault(&self) -> Option<crate::Error> {
+        let mut life = self.life.lock().unwrap();
+        if let Some(fault) = life.fault.as_mut() {
+            return Some(fault.take());
+        }
+        life.trailing_fault.as_mut().map(StreamFault::take)
     }
 }
 
@@ -179,6 +277,7 @@ impl StreamSink {
             life: Mutex::new(Life {
                 outcome: None,
                 fault: None,
+                trailing_fault: None,
                 trailing: None,
                 waiting: VecDeque::new(),
             }),
@@ -388,6 +487,28 @@ impl StreamSink {
             PushOutcome::Gone
         }
     }
+
+    /// 排空式失败收尾（保留具体错误类型）：不丢弃已经进入通道缓冲的数据块，
+    /// 消费者顺序读完所有缓冲块后再在终态收到 `Err(err)`（保留具体错误类型可 `downcast_ref`）；
+    /// 同时立即以 [`StreamOutcome::Failed`] 通知观察者并拒绝后续推送。
+    ///
+    /// 适用于“流式输出中途出错但前置增量/部分产物仍需交付”的场景（如 LLM 流式生成）。
+    pub fn fail_after_drain(&self, err: impl Into<crate::Error>) -> PushOutcome {
+        let err = err.into();
+        let message = err.to_string();
+        if self
+            .state
+            .finish_after_drain(StreamOutcome::Failed(message), StreamFault::from_error(err))
+        {
+            PushOutcome::Sent
+        } else {
+            PushOutcome::Gone
+        }
+    }
+
+    pub(crate) fn is_failed(&self) -> bool {
+        self.state.is_failed()
+    }
 }
 
 /// 消费者侧的异步迭代器。
@@ -489,7 +610,7 @@ impl AsyncStream {
     }
 
     fn end(&self) -> Result<Option<Value>> {
-        match self.state.take_fault() {
+        match self.state.take_end_fault() {
             Some(fault) => Err(fault),
             None => Ok(None),
         }
@@ -515,9 +636,10 @@ impl Drop for AsyncStream {
         self.state.gone.store(true, Ordering::SeqCst);
         self.state.finish(
             StreamOutcome::Abandoned,
-            Some(StreamFault::from_message(
-                "消费者已经不再读这条流".to_string(),
-            )),
+            Some(StreamFault::from_error(Box::new(StreamError::new(
+                StreamErrorKind::Cancelled,
+                "消费者已经不再读这条流",
+            )))),
         );
         // 再取消提供者任务：它可能正卡在一次与流无关的 await 上，单靠
         // `gone` 标记永远不会醒来。取消是同步的；等待在 fiber 卸载路径。

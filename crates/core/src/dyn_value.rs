@@ -150,6 +150,25 @@ pub trait ExternService: Send + Sync + 'static {
     fn has_method(&self, method: &str) -> bool {
         self.methods().iter().any(|known| known == method)
     }
+    /// 建议的流式通道窗口大小（默认 [`crate::STREAM_WINDOW`]）；返回 0 时由内核夹紧到 1。
+    fn stream_window(&self) -> usize {
+        crate::STREAM_WINDOW
+    }
+    /// 该服务的 `call_stream` 是否会挂起并持续推送异步流（默认 `false`）。
+    ///
+    /// 返回 `true` 时，内核会在首次 poll `call_stream` 之前先校验调用方 fiber 与 Tokio
+    /// 运行时能否托管后台任务，防止“无法托管却已触发外部副作用”。
+    fn is_async_stream(&self) -> bool {
+        false
+    }
+    /// 该 T1 原生服务是否希望由内核在 `call_iface` / `call_iface_stream` 结算时
+    /// 写入 [`crate::TraceRecord`]（默认 `false`，保持 ADR 0009 §2.2 既有口径不变）。
+    ///
+    /// T2 宿主桥接（`PluginIface`）由宿主在 `call_inbound` 自行记账，保持默认 `false`。
+    /// T1 原生关键服务（如 LLM Provider）覆写返回 `true` 即可获得完整的 T1 逐跳可观测性。
+    fn trace_native_calls(&self) -> bool {
+        false
+    }
     /// 调用一个方法。
     ///
     /// `caller_meta` 是**调用点**上的合并结果 `d(k) ⊕ ι(k)`（M3，论文 §6.3）：
@@ -184,7 +203,10 @@ pub trait ExternService: Send + Sync + 'static {
                     Ok(())
                 }
                 // 刚开流、窗口 ≥ 1：第一块推不进只可能是流已经被收场。
-                _ => Err("流在提供者的返回值送达之前就结束了".into()),
+                _ => Err(Box::new(crate::StreamError::new(
+                    crate::StreamErrorKind::ClosedBeforeDelivery,
+                    "流在提供者的返回值送达之前就结束了",
+                )) as Error),
             }
         })
     }

@@ -158,7 +158,17 @@
 | `Ctx::next_detailed` | fn | `crates/abi/src/sdk.rs` |
 | `Ctx::stream_fail_payload` | fn | `crates/abi/src/sdk.rs` |
 | `STREAM_WINDOW` | const | `crates/core/src/stream.rs` |
+| `StreamErrorKind` | enum | `crates/core/src/stream.rs` |
+| `StreamError` | struct | `crates/core/src/stream.rs` |
 | `StreamSink::fail_error` | fn | `crates/core/src/stream.rs` |
+| `StreamSink::fail_after_drain` | fn | `crates/core/src/stream.rs` |
+| `EffectHandle` | struct | `crates/core/src/fiber.rs` |
+| `Fiber::try_effect_handle` | fn | `crates/core/src/fiber.rs` |
+| `Fiber::generation_cancel_token` | fn | `crates/core/src/fiber.rs` |
+| `Context::generation_cancel_token` | fn | `crates/core/src/context.rs` |
+| `CancelToken::already_cancelled` | fn | `crates/core/src/cancel.rs` |
+| `CancelToken::child` | fn | `crates/core/src/cancel.rs` |
+| `CancelToken::link_all` | fn | `crates/core/src/cancel.rs` |
 | `host_api` | fn | `crates/host/src/lib.rs` |
 | `call_plugin_detailed` | unsafe fn | `crates/host/src/ffi_buf.rs` |
 | `DERIVED_HANDLE_TAG` | const | `crates/host/src/lib.rs` |

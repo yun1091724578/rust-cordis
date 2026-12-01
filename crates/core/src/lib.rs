@@ -37,9 +37,9 @@ pub use dyn_value::{
 };
 pub use event::{is_bailed, Args, Call, Filter, Handler, Mode, Next, Ret};
 pub use fiber::{
-    BackgroundCleanupGuard, CleanupError, CleanupErrorKind, CloseReport, CloseStatus, Fiber,
-    FiberState, LifecyclePolicy, PendingInject, PendingReason, ReloadDeferred, SpawnScopedError,
-    UpdateOutcome, UID_DISPOSED, UID_ROOT,
+    BackgroundCleanupGuard, CleanupError, CleanupErrorKind, CloseReport, CloseStatus, EffectHandle,
+    Fiber, FiberState, LifecyclePolicy, PendingInject, PendingReason, ReloadDeferred,
+    SpawnScopedError, UpdateOutcome, UID_DISPOSED, UID_ROOT,
 };
 pub use hook_scope::{ScopeAnchor, ScopePredicate};
 pub use iface::Iface;
@@ -50,7 +50,8 @@ pub use store::{
     ServiceInfo, SetHook, Store, ValidationError,
 };
 pub use stream::{
-    AsyncStream, PushOutcome, StreamObserver, StreamOutcome, StreamSink, STREAM_WINDOW,
+    AsyncStream, PushOutcome, StreamError, StreamErrorKind, StreamObserver, StreamOutcome,
+    StreamSink, STREAM_WINDOW,
 };
 pub use trace::{
     current_caller_uid, current_correlation_id, enter_correlation, scope_correlation,
