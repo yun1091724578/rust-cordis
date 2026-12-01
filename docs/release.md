@@ -12,6 +12,10 @@
 
 ## 当前版本
 
+- **`0.1.8`**（tag `v0.1.8`）：代次取消原语、结构化流错误、T1 原生服务流/追踪扩展与 SDK `macros` 可选裁剪（无破坏性变更）：
+  - **代次取消与显式 Effect 句柄**：新增 `Fiber::generation_cancel_token`、`Context::generation_cancel_token`（每代 `apply()` 绑定独立取消令牌，无需额外注册 `effect` 回调即可在重载/卸载时自动取消），新增 `CancelToken::already_cancelled` / `CancelToken::child` / `CancelToken::link_all`（多源取消联动并自动回收死链接）及 `EffectHandle` / `Fiber::try_effect_handle`。
+  - **结构化流错误与 T1 服务流/追踪钩子**：新增 `StreamErrorKind` / `StreamError` 与 `StreamSink::fail_after_drain`（排空已入队缓冲后再交付终态错误）；`ExternService` 新增带默认实现的 `stream_window`、`is_async_stream`（先校验托管条件再首次 poll，避免无宿主运行时先触发外部副作用）与 `trace_native_calls`（结合 `Store::resolve_with_owner` 为关键 T1 原生服务开启逐跳 `TraceRecord` 归因）；`host::ffi_buf::payload_of` 保留 `StreamError` 的 `code` / `category` / `certainty`。
+  - **SDK 门面按需裁剪与 API 清单同步**：`rust-cordis-sdk` 新增可选 `macros` 特性（保持默认开启向后兼容），支持 `default-features = false` 的纯 Rust 消费者免拉取过程宏依赖；同步更新 `xtask inventory` 与 `docs/api-inventory.md`。
 - **`0.1.7`**（tag `v0.1.7`）：正确性加固、并发收敛修复、零行为变更重构与三平台/Miri/1M-soak 验证闭环（无新增破坏性变更）：
   - **ABI 边界与内存安全（Miri 全量零 UB / 零告警）**：`HostApi::field_at` 改用 `checked_add` 防算术溢出；`Out::write` 显式校验非零 `cap` 下的空指针与 `isize::MAX` 上限；`sdk::attach` 改按字节拷贝读取前 8 字节 `(abi_version, size)` 消除未对齐解引用 UB；`DescSlot` 改用 `SyncDescPtr(*const PluginDesc)` 保持 strict provenance。
   - **核心生命周期与并发收敛**：`Fiber::unload()` 入口通过 `is_disposed_quiescent()` 成为真正幂等操作，彻底消除滞后 `settle()` 将终态 `Disposed` 反弹回 `Unloading` 的竞态；`Fiber::set_state` 固化 `Disposed` 吸收态约束；`Store::on_commit_async` 支持在 `update_with` 内异步落盘，避免阻塞 Tokio worker；修复 `CancelToken` 多等待者唤醒、`Store` 运行时锁序与 `Context::once` 手动释放清理、`App::close` 重入保活。
