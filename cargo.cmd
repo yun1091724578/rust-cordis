@@ -9,10 +9,14 @@ rem   cargo.cmd test --workspace --offline
 rem   cargo.cmd fetch
 rem   cargo.cmd run -p demo
 setlocal
-if not defined CARGO_HOME set "CARGO_HOME=C:\cordis-rs-cargo-home"
+if not defined CARGO_HOME set "CARGO_HOME=E:\cordis-cache\cargo-home"
 if not exist "%CARGO_HOME%" mkdir "%CARGO_HOME%"
-rem Redirect target dir to an ASCII path for GNU ld compatibility.
-if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=C:\cordis-rs-target"
+rem Redirect target and temp dirs to ASCII paths on E: for GNU ld compatibility and to keep C: clean.
+if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=E:\cordis-cache\rust-cordis-target"
+if not defined CORDIS_TMP_DIR set "CORDIS_TMP_DIR=E:\cordis-cache\tmp"
+if not exist "%CORDIS_TMP_DIR%" mkdir "%CORDIS_TMP_DIR%"
+set "TEMP=%CORDIS_TMP_DIR%"
+set "TMP=%CORDIS_TMP_DIR%"
 rem Set CARGO_HTTP_PROXY / HTTPS_PROXY in your environment if a proxy is needed.
 rem Avoid -C prefer-dynamic failures in windows-gnu proc-macro lib tests without external mingw.
 if not defined RUSTFLAGS set "RUSTFLAGS=-C prefer-dynamic=no"
