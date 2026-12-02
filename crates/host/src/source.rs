@@ -11,9 +11,10 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 /// 插件随产物一起发布的清单。文件名是 `<artifact>.manifest.json`。
 ///
-/// `provides` / `requires` 是 **P1-1 的可选依赖声明**：前者是服务键 → 该插件提供的
-/// 版本，后者是服务键 → 版本范围。旧 manifest 不带这两个字段仍然合法（缺省为空）；
-/// 它们只用于装载前的依赖预检，不是运行时注入或隔离的证明。
+/// `provides` / `requires` / `optionalRequires` 是 **P1-1 的依赖声明**：
+/// 前者是服务键 → 该插件提供的版本，后两者分别是必需/可选依赖的版本范围。
+/// 旧 manifest 不带这些字段仍然合法（缺省为空）；它们只用于装载前的依赖预检，
+/// 不是运行时注入或隔离的证明。
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct PluginManifest {
     pub id: String,
@@ -24,9 +25,12 @@ pub struct PluginManifest {
     /// 服务键 → 该插件提供的 semver 版本（字符串形态，转换计划时才解析）。
     #[serde(default)]
     pub provides: BTreeMap<String, String>,
-    /// 服务键 → 该插件要求的 semver range（字符串形态，转换计划时才解析）。
+    /// 服务键 → 该插件必需依赖的 semver range（字符串形态，转换计划时才解析）。
     #[serde(default)]
     pub requires: BTreeMap<String, String>,
+    /// 服务键 → 该插件可选依赖的 semver range（缺席允许，但有提供者时必须满足版本约束）。
+    #[serde(default, rename = "optionalRequires")]
+    pub optional_requires: BTreeMap<String, String>,
 }
 
 /// 允许加载的插件身份。`sha256` 是 artifact 的完整 SHA-256。

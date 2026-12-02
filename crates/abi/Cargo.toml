@@ -11,5 +11,9 @@ description = "Cordis 插件 ABI v1：单入口 op 协议 + 宿主函数表 + �
 [lib]
 name = "cordis_abi"
 
+[features]
+default = ["ffi"]
+ffi = []
+
 [dependencies]
 serde_json = { workspace = true }

@@ -1,6 +1,6 @@
 //! T1 evaluator: runs the fixed five-case suite through the T2 pipeline.
 
-use cordis_core::{BoxFuture, Config, Context, ExternService, Result};
+use cordis_core::{BoxFuture, CallContext, Config, Context, ExternService, Result};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
@@ -25,7 +25,7 @@ impl ExternService for Evaluator {
 
     fn call(
         &self,
-        _caller_meta: Option<Config>,
+        _call_ctx: CallContext,
         method: String,
         args: Config,
     ) -> BoxFuture<Result<Config>> {

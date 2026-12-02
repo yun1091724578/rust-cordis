@@ -178,6 +178,16 @@ pub trait Plugin: Send + Sync + 'static {
         Inject::default()
     }
 
+    /// **可选依赖声明**：这个插件声明自己可能消费、但不阻塞激活的服务键。
+    ///
+    /// 内核在 `Fiber::new` 建表阶段自动写入 `fiber.optional_inject`（与必需 `inject` 冲突时
+    /// 必需优先），并在 `internal/plugin` 观察者结束后封闭依赖集合，拒绝运行期扩容。
+    /// 预挂载能力清单（`Capabilities` / `inspect` / `loader.report` / `status`）与运行时
+    /// `call_iface` / `ctx.require` 共用这一声明源。
+    fn optional_inject(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// **provision 声明**（M5）：这个插件声明自己能安装哪些 key。
     ///
     /// 命名空间与 [`Store::impls_owned_by`] **同一口径**（今天都是裸名；
@@ -277,8 +287,74 @@ impl Plugin for Provisioned {
         self.inner.inject()
     }
 
+    fn optional_inject(&self) -> Vec<String> {
+        self.inner.optional_inject()
+    }
+
     fn provision(&self) -> Vec<String> {
         self.provision.clone()
+    }
+
+    fn validate(&self, raw: Config) -> std::result::Result<Config, ValidationError> {
+        self.inner.validate(raw)
+    }
+
+    fn config_schema(&self) -> Option<String> {
+        self.inner.config_schema()
+    }
+
+    fn volatile_paths(&self) -> Vec<String> {
+        self.inner.volatile_paths()
+    }
+
+    fn apply_volatile(&self, ctx: &Ctx, values: &[(String, Config)]) -> Result<()> {
+        self.inner.apply_volatile(ctx, values)
+    }
+
+    fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<Result<()>> {
+        self.inner.apply(ctx, config)
+    }
+}
+
+/// 给任意插件**加上可选依赖声明**（与 [`with_provision`] 对称）。
+pub fn with_optional_inject(
+    plugin: Arc<dyn Plugin>,
+    optional_inject: Vec<String>,
+) -> Arc<dyn Plugin> {
+    Arc::new(OptionalInjected {
+        inner: plugin,
+        optional_inject,
+    })
+}
+
+struct OptionalInjected {
+    inner: Arc<dyn Plugin>,
+    optional_inject: Vec<String>,
+}
+
+impl Plugin for OptionalInjected {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn version(&self) -> Option<&str> {
+        self.inner.version()
+    }
+
+    fn key(&self) -> PluginKey {
+        self.inner.key()
+    }
+
+    fn inject(&self) -> Inject {
+        self.inner.inject()
+    }
+
+    fn optional_inject(&self) -> Vec<String> {
+        self.optional_inject.clone()
+    }
+
+    fn provision(&self) -> Vec<String> {
+        self.inner.provision()
     }
 
     fn validate(&self, raw: Config) -> std::result::Result<Config, ValidationError> {
@@ -1164,12 +1240,12 @@ impl Store {
         self.resolve_with_owner(ctx, name).map(|(value, _)| value)
     }
 
-    /// 解析服务并一并返回提供方 fiber 的 `(uid, plugin_name)`（供 T1 `TraceSink` 归因）。
+    /// 解析服务并一并返回提供方 fiber（供 T1 `TraceSink` 归因与 `CallContext` 取消级联）。
     pub(crate) fn resolve_with_owner(
         &self,
         ctx: &Ctx,
         name: &str,
-    ) -> std::result::Result<(Dyn, Option<(u64, String)>), ResolveError> {
+    ) -> std::result::Result<(Dyn, Option<Arc<Fiber>>), ResolveError> {
         let initial_fiber = match ctx.fiber_opt() {
             Some(fiber) => {
                 // 即使外部仍持有 `Arc<Fiber>`，已处置完（`FiberState::Disposed`）的陈旧上下文也必须 fail-closed；
@@ -1220,10 +1296,7 @@ impl Store {
         let mut fiber = initial_fiber;
         loop {
             if let Some(impl_) = fiber.committed(name, realm) {
-                let owner = impl_
-                    .fiber
-                    .upgrade()
-                    .map(|f| (f.uid(), f.name().to_string()));
+                let owner = impl_.fiber.upgrade();
                 return Ok((impl_.get(), owner));
             }
             if fiber.declares_inject(name) {
@@ -1256,7 +1329,7 @@ impl Store {
         ctx: &Ctx,
         name: &str,
         strict: bool,
-    ) -> Option<(Dyn, Option<(u64, String)>)> {
+    ) -> Option<(Dyn, Option<Arc<Fiber>>)> {
         let realm = self.realm_of(ctx, name);
         let impl_ = self.impls.lock().unwrap().get(&realm).cloned()?;
         let owner_fiber = impl_.fiber.upgrade();
@@ -1269,8 +1342,7 @@ impl Store {
                 return None;
             }
         }
-        let owner = owner_fiber.map(|f| (f.uid(), f.name().to_string()));
-        Some((impl_.get(), owner))
+        Some((impl_.get(), owner_fiber))
     }
 
     /// 注册一个服务实现。返回的 disposer 会**先等所有依赖者卸载完，再删自己的条目**
@@ -2168,18 +2240,22 @@ impl Store {
         optional_inject: &[String],
         host_label: Option<&str>,
     ) -> Arc<Fiber> {
+        let mut combined_optional = plugin.optional_inject();
+        for name in optional_inject {
+            if !combined_optional.iter().any(|existing| existing == name) {
+                combined_optional.push(name.clone());
+            }
+        }
         let runtime = self.runtime_for(&plugin);
         let fiber = Fiber::new(
             parent,
             config,
             inject,
+            combined_optional,
             Some(runtime),
             self,
             host_label.map(Arc::<str>::from),
         );
-        for name in optional_inject {
-            fiber.add_optional_inject(name);
-        }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let fiber = fiber.clone();
             handle.spawn(async move { fiber.settle().await });

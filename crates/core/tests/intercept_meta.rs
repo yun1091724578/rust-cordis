@@ -10,7 +10,8 @@
 //! 策略留给提供者：内核只**传递**合并结果，不做访问控制裁决。
 
 use cordis_core::{
-    App, Config, Ctx, ExternService, FiberState, Inject, Plugin, ResolvedConfig, Result,
+    App, CallContext, Config, Ctx, ExternService, FiberState, Inject, Plugin, ResolvedConfig,
+    Result,
 };
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -37,10 +38,11 @@ impl ExternService for Echo {
 
     fn call(
         &self,
-        caller_meta: Option<Config>,
+        call_ctx: CallContext,
         _method: String,
         _args: Config,
     ) -> cordis_core::BoxFuture<Result<Config>> {
+        let caller_meta = call_ctx.into_caller_meta();
         Box::pin(async move { Ok(json!({ "meta": caller_meta })) })
     }
 }
@@ -63,7 +65,7 @@ impl ExternService for Recorder {
 
     fn call(
         &self,
-        caller_meta: Option<Config>,
+        call_ctx: CallContext,
         _method: String,
         _args: Config,
     ) -> cordis_core::BoxFuture<Result<Config>> {
@@ -71,7 +73,7 @@ impl ExternService for Recorder {
         self.0
             .lock()
             .unwrap()
-            .push(caller_meta.unwrap_or(Config::Null));
+            .push(call_ctx.into_caller_meta().unwrap_or(Config::Null));
         Box::pin(async move { Ok(Config::Null) })
     }
 }

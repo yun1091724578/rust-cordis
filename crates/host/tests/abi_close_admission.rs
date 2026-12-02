@@ -34,7 +34,12 @@ impl ExternService for Service {
     fn methods(&self) -> Vec<String> {
         vec!["hang".into(), "probe".into()]
     }
-    fn call(&self, _: Option<Config>, method: String, _: Config) -> BoxFuture<CoreResult<Config>> {
+    fn call(
+        &self,
+        _: cordis_core::CallContext,
+        method: String,
+        _: Config,
+    ) -> BoxFuture<CoreResult<Config>> {
         CALLS.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             if method == "hang" {

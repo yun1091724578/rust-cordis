@@ -1,8 +1,8 @@
 //! `cordis status`：装载后解释未就绪原因（独立测试二进制，假插件源）。
 
 use cordis_core::{
-    BoxFuture, CloseStatus, Config, Ctx, Disposable, ExternService, Inject, PendingReason, Plugin,
-    PluginKey,
+    BoxFuture, CallContext, CloseStatus, Config, Ctx, Disposable, ExternService, Inject,
+    PendingReason, Plugin, PluginKey,
 };
 use cordis_host::loader::{LoadedFile, PluginSource};
 use cordis_host::patch::Entry;
@@ -30,7 +30,7 @@ impl ExternService for StatusService {
 
     fn call(
         &self,
-        _caller_meta: Option<Config>,
+        _call_ctx: CallContext,
         _method: String,
         _args: Config,
     ) -> BoxFuture<cordis_core::Result<Config>> {

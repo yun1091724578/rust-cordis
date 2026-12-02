@@ -307,7 +307,7 @@ impl cordis_core::ExternService for DeferredService {
     fn methods(&self) -> Vec<String> {
         vec!["run".into()]
     }
-    fn call(&self, _: Option<Config>, _: String, _: Config) -> BoxFuture<Result<Config>> {
+    fn call(&self, _: CallContext, _: String, _: Config) -> BoxFuture<Result<Config>> {
         Box::pin(async {
             tokio::task::yield_now().await;
             Ok(json!(42))
@@ -1439,7 +1439,7 @@ async fn r3_p2_host_ctx_call_iface_reentrant_abort_does_not_double_settle() {
         }
         fn call(
             &self,
-            _caller_meta: Option<Config>,
+            _call_ctx: CallContext,
             _method: String,
             _args: Config,
         ) -> cordis_core::BoxFuture<cordis_core::Result<Config>> {

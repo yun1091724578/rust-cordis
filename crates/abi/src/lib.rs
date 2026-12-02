@@ -26,54 +26,67 @@
 //!    但那是第二期优化，不是第一期的正确性来源。
 
 #![allow(non_camel_case_types)]
+#![cfg_attr(not(feature = "ffi"), forbid(unsafe_code))]
 
 pub mod error;
+#[cfg(feature = "ffi")]
 pub mod sdk;
 
 pub use error::ErrorPayload;
 
+#[cfg(feature = "ffi")]
 use std::os::raw::c_char;
 
 /// ABI 主版本。宿主只接受**相等**的 `abi_version`（次版本用 `size` 字段做扩展探测）。
+#[cfg(feature = "ffi")]
 pub const ABI_VERSION: u32 = 1;
 
 /// 结构化错误载荷的版本。`0`/缺失 = 只支持纯文本；`1` = [`ErrorPayload`] 的线格式。
+#[cfg(feature = "ffi")]
 pub const ERROR_FORMAT_V1: u32 = 1;
 
 /// 配置 schema 的展示上限（1 MiB）。
 ///
 /// schema 只用于装载前审阅，不应成为内存放大器。SDK 构造器拒绝超限声明；
 /// 宿主把超限 Blob 当作“非法声明”记录诊断，而不是解析/复制它。
+#[cfg(feature = "ffi")]
 pub const MAX_CONFIG_SCHEMA_BYTES: usize = 1024 * 1024;
 
 /// 插件必须导出的符号名。
+#[cfg(feature = "ffi")]
 pub const ENTRY_SYMBOL: &[u8] = b"cordis_plugin_v1\0";
 
 // ------------------------------------------------------------------ op 码
 
 /// 装载插件：`a` = 该行的 config JSON。插件应在此刻注册服务与监听器。
+#[cfg(feature = "ffi")]
 pub const OP_APPLY: u32 = 1;
 /// 卸载插件：释放插件自己持有的状态（宿主负责回收 fiber 上的所有注册）。
 ///
 /// 契约（M1-1）：只在插件**成功装载**（OP_APPLY 返回 STATUS_OK）之后投递，
 /// 且排在该插件注册的全部清理动作（OP_CLEANUP）**之后**——插件的 cleanup 期间
 /// ctx 句柄仍然有效；apply 失败的实例不会收到本通知。
+#[cfg(feature = "ffi")]
 pub const OP_DISPOSE: u32 = 2;
 /// 宿主回调插件注册的监听器：`a` = `{"kind": "event"|"iface"|"dispatch", "id": <u64>, "dispatch_id": <u64>, "event": ..., "method": ..., "args": [...]}`，
 /// （`dispatch_id` 自 ABI v2 #17 起随入站回调下发：要挂起就记住它，之后用 `ctx_fulfill` 结算。）
 /// 返回值是 `{"ret": <JSON>}`；`null` 与 `false` 都**不是** bail 值（对齐 `events.ts:7`，M1-3），
 /// 其余值（含 `0`、空串）都会截断 `bail`/`serial` 链。
 /// 也可以返回 `STATUS_PENDING` 表示**挂起**（M2）：宿主会等 `ctx_fulfill(handle, dispatch_id, payload)` 再继续。
+#[cfg(feature = "ffi")]
 pub const OP_CALLBACK: u32 = 3;
 /// 宿主回调插件注册的清理动作：`a` = `{"id": <u64>}`。
+#[cfg(feature = "ffi")]
 pub const OP_CLEANUP: u32 = 4;
 /// 探活：宿主用它确认插件真的在跑（也想给"版本不匹配但结构可读"留一条路）。
+#[cfg(feature = "ffi")]
 pub const OP_PING: u32 = 5;
 /// 查询插件的 **volatile 声明**（M4-5）：`ret` = 点号路径的 JSON 数组（如 `["data"]`）。
 ///
 /// 与 [`OP_APPLY`] 的关系：声明是插件的**静态能力**（编译期就知道），
 /// 所以这个查询在 `apply` 前后都能答；宿主在装载成功后查一次并缓存。
 /// 不参与的插件返回 `STATUS_OK` + `[]`（或对旧插件而言，本 op 不存在 ⇒ `Unsupported`）。
+#[cfg(feature = "ffi")]
 pub const OP_VOLATILE_PATHS: u32 = 6;
 /// 推送 volatile 新值（M4-5）：`a` = `{"paths": [{"path": "data", "value": <JSON>}]}`。
 ///
@@ -81,13 +94,33 @@ pub const OP_VOLATILE_PATHS: u32 = 6;
 /// **新值**推给插件，由插件更新**该实例**那份副本（`sdk::volatile("data")` 读的就是它）。
 /// 同一个 cdylib 的多个实例各自保存自己的副本；`ctx` 参数指明这次推给哪个实例。
 /// 推送失败（返回 `STATUS_ERR`）⇒ 宿主放弃这次提交、保留运行值。
+#[cfg(feature = "ffi")]
 pub const OP_VOLATILE_APPLY: u32 = 7;
+/// 查询插件的**扩展静态能力清单**（句柄 0，不要求实例已挂载）：
+/// `ret` = 开放 JSON 对象，如 `{"optionalInject": ["tools@1"], "version": "1.0.0"}`。
+///
+/// 与 [`OP_VOLATILE_PATHS`] 同一前向兼容机制：旧插件不认识本 op 返回 `STATUS_UNSUPPORTED`，
+/// 宿主降级为空声明；后续新增静态元数据（版本、可选依赖等）统一走本 JSON 槽位，
+/// 不再扩张 `PluginDesc` 二进制布局。
+#[cfg(feature = "ffi")]
+pub const OP_CAPABILITIES: u32 = 8;
+/// 宿主主动取消单次在飞入站派发（值调用 `call_iface` 或流调用 `call_iface_stream`）：
+/// `a` = `{"dispatch_id": <u64>, "code": "host_cancel", "category": "cancel", "certainty": "unknown", "reason": "..."}`。
+///
+/// 幂等、单向协作取消通知；不要求插件阻塞清理。旧插件不认识本 op 返回 `STATUS_UNSUPPORTED` 时
+/// 宿主静默降级，不破坏 ABI v1 前向兼容。
+#[cfg(feature = "ffi")]
+pub const OP_CANCEL: u32 = 9;
 
 /// `kind` 取值（宿主与插件共用的判别字段）。
+#[cfg(feature = "ffi")]
 pub const KIND_EVENT: &str = "event";
+#[cfg(feature = "ffi")]
 pub const KIND_IFACE: &str = "iface";
+#[cfg(feature = "ffi")]
 pub const KIND_DISPATCH: &str = "dispatch";
 /// M2b：waterfall 的 `on_done` 交付——`{kind:"next", id:on_done, args:[{"result": …}]}`。
+#[cfg(feature = "ffi")]
 pub const KIND_NEXT: &str = "next";
 /// 流（ADR 0001 §5）：宿主把"窗口腾出位置了"送回提供者——
 /// `{kind:"stream-credit", id:on_credit, args:[{"result":{"window":n,"dispatch_id":id}}]}`；
@@ -95,18 +128,26 @@ pub const KIND_NEXT: &str = "next";
 ///
 /// 与 [`KIND_NEXT`] 同一形态：**路由靠 `id`（续延），不靠 `kind`**——插件侧不需要
 /// 为它加解析分支。
+#[cfg(feature = "ffi")]
 pub const KIND_STREAM_CREDIT: &str = "stream-credit";
 
 // ------------------------------------------------------------------ 函数指针别名
 
+#[cfg(feature = "ffi")]
 pub type CtxGetFn = unsafe extern "C" fn(ctx: u64, name: Blob, out: *mut Out) -> i32;
+#[cfg(feature = "ffi")]
 pub type CtxProvideFn =
     unsafe extern "C" fn(ctx: u64, name: Blob, value_json: Blob, out: *mut Out) -> i32;
+#[cfg(feature = "ffi")]
 pub type CtxOnFn = unsafe extern "C" fn(ctx: u64, event: Blob, cb: u64, out: *mut Out) -> i32;
+#[cfg(feature = "ffi")]
 pub type CtxEffectFn = unsafe extern "C" fn(ctx: u64, cb: u64, out: *mut Out) -> i32;
+#[cfg(feature = "ffi")]
 pub type CtxEmitFn =
     unsafe extern "C" fn(ctx: u64, event: Blob, payload: Blob, cb: u64, out: *mut Out) -> i32;
+#[cfg(feature = "ffi")]
 pub type LogFn = unsafe extern "C" fn(ctx: u64, level: u32, message: Blob) -> i32;
+#[cfg(feature = "ffi")]
 pub type CtxProvideIfaceFn = unsafe extern "C" fn(
     ctx: u64,
     name: Blob,
@@ -115,6 +156,7 @@ pub type CtxProvideIfaceFn = unsafe extern "C" fn(
     cb: u64,
     out: *mut Out,
 ) -> i32;
+#[cfg(feature = "ffi")]
 pub type CtxCallIfaceFn = unsafe extern "C" fn(
     ctx: u64,
     service: Blob,
@@ -124,13 +166,16 @@ pub type CtxCallIfaceFn = unsafe extern "C" fn(
     cb: u64,
     out: *mut Out,
 ) -> i32;
+#[cfg(feature = "ffi")]
 pub type CtxDispatchFn =
     unsafe extern "C" fn(ctx: u64, event: Blob, payload: Blob, cb: u64, out: *mut Out) -> i32;
 /// M2-1：读一个**必需**服务。签名与 [`CtxGetFn`] 相同，但语义更严格——
 /// 未声明 `inject` / 提供者未就绪 / 跨隔离域都会返回 `STATUS_ERR` 与一条可读消息。
+#[cfg(feature = "ffi")]
 pub type CtxRequireFn = unsafe extern "C" fn(ctx: u64, name: Blob, out: *mut Out) -> i32;
 /// M2-2：覆盖**自己提供的**服务值（对应 JS 的 `ctx.set(name, value)`）。
 /// 名字没 provide 过、或实现者不是当前 fiber，都会返回 `STATUS_ERR`。
+#[cfg(feature = "ffi")]
 pub type CtxSetFn =
     unsafe extern "C" fn(ctx: u64, name: Blob, value_json: Blob, out: *mut Out) -> i32;
 /// ABI v2 #12（M1）：派生 realm 子 context。`key` = 隔离键、`label` = 可读标签，
@@ -138,28 +183,34 @@ pub type CtxSetFn =
 ///
 /// 子 context 继承调用方实例身份（回调 id 仍走原实例派发），但 realm 隔离：
 /// 通过派生句柄的 `ctx_get`/`ctx_require` 读的是隔离域内的值。
+#[cfg(feature = "ffi")]
 pub type CtxIsolateFn =
     unsafe extern "C" fn(ctx: u64, key: Blob, label: Blob, out: *mut Out) -> i32;
 /// ABI v2 #13（M1）：派生 intercept 子 context。`metadata` = 拦截配置 JSON，
 /// 成功时 `out` = `{"handle": <u64>}`。子 context（isolate/intercept 派生）
 /// 可以读到这份 metadata；真正的消费点在 M3。
+#[cfg(feature = "ffi")]
 pub type CtxInterceptFn =
     unsafe extern "C" fn(ctx: u64, key: Blob, metadata: Blob, out: *mut Out) -> i32;
 /// ABI v2 #14（M1）：挂一个子组件。`url` 交给 `PluginSource` 解析；
 /// `url = "@native:<name>"` 走 `NativeRegistry`。成功时 `out` = `{"handle": <u64>}`。
 /// 新 fiber 是**调用方 fiber 的一个 effect**：父 dispose ⇒ 子 dispose。
+#[cfg(feature = "ffi")]
 pub type CtxUseFn = unsafe extern "C" fn(ctx: u64, url: Blob, config: Blob, out: *mut Out) -> i32;
 /// ABI v2 #15（M1）：回收一个派生 ctx 句柄或子 fiber 句柄。
 /// `target` = `{"handle": <u64>}` 形式的 JSON。
+#[cfg(feature = "ffi")]
 pub type CtxDisposeFn = unsafe extern "C" fn(ctx: u64, target: Blob, out: *mut Out) -> i32;
 /// ABI v2 #16（M1）：卸载调用者自己。宿主把调用插件所在 loader 行标记
 /// disabled 并**持久化**（绝不静默）。
+#[cfg(feature = "ffi")]
 pub type CtxDisposeSelfFn = unsafe extern "C" fn(ctx: u64, out: *mut Out) -> i32;
 /// ABI v2 #17（M2）：结算一个返回过 [`STATUS_PENDING`] 的入站续延。
 ///
 /// `dispatch_id` 由宿主在发起入站回调时随载荷下发；`payload` = 这次回调的
 /// **返回值本身**（与同步路径 `{"ret": …}` 的内层同物）。
 /// 键是「实例 × dispatch_id」：每 id **恰好结算一次**，重复结算是一条可读错误。
+#[cfg(feature = "ffi")]
 pub type CtxFulfillFn =
     unsafe extern "C" fn(ctx: u64, dispatch_id: u64, payload: Blob, out: *mut Out) -> i32;
 /// ABI v2 #18（M2b）：续跑 waterfall 的**剩余链**。
@@ -168,6 +219,7 @@ pub type CtxFulfillFn =
 /// 是传给下游的新实参。宿主用一个内部任务推进剩余链（同步时就地完成），
 /// 完成后以 `{kind:"next", id:on_done, args:[{"result": …}]}` 回调插件，
 /// 插件随后用 `ctx_fulfill(dispatch_id, 终值)` 结算。
+#[cfg(feature = "ffi")]
 pub type CtxNextFn = unsafe extern "C" fn(
     ctx: u64,
     dispatch_id: u64,
@@ -177,6 +229,7 @@ pub type CtxNextFn = unsafe extern "C" fn(
 ) -> i32;
 /// ABI v2 #19（M2c）：取消一次在飞派发——该派发**及其后代**（在同一实例上的
 /// 挂起续延、waterfall 帧、出站派发的续延）全部以「已取消」结算。
+#[cfg(feature = "ffi")]
 pub type CtxAbortFn = unsafe extern "C" fn(ctx: u64, dispatch_id: u64, out: *mut Out) -> i32;
 /// ABI v2 #20（流，ADR 0001 §5）：往**这次派发对应的流**里推一块（JSON）。
 ///
@@ -189,6 +242,7 @@ pub type CtxAbortFn = unsafe extern "C" fn(ctx: u64, dispatch_id: u64, out: *mut
 ///
 /// `on_credit` 只在返回 `STATUS_PENDING` 时被记账（一次一个位置）；返回其它码时
 /// 它不被使用（插件侧应当把登记的那条续延忘掉）。
+#[cfg(feature = "ffi")]
 pub type CtxStreamPushFn = unsafe extern "C" fn(
     ctx: u64,
     dispatch_id: u64,
@@ -197,19 +251,25 @@ pub type CtxStreamPushFn = unsafe extern "C" fn(
     out: *mut Out,
 ) -> i32;
 /// ABI v2 #21（流）：正常收尾——消费者读完已缓冲的块之后拿到 `Ok(None)`。
+#[cfg(feature = "ffi")]
 pub type CtxStreamCloseFn = unsafe extern "C" fn(ctx: u64, dispatch_id: u64, out: *mut Out) -> i32;
 /// ABI v2 #22（流）：失败收尾——消费者**立刻**读到 `reason`（缓冲丢弃）。
+#[cfg(feature = "ffi")]
 pub type CtxStreamFailFn =
     unsafe extern "C" fn(ctx: u64, dispatch_id: u64, reason: Blob, out: *mut Out) -> i32;
 
 // ------------------------------------------------------------------ 状态码
 
+#[cfg(feature = "ffi")]
 pub const STATUS_OK: i32 = 0;
 /// 失败：`out` 里是 UTF-8 的错误消息。
+#[cfg(feature = "ffi")]
 pub const STATUS_ERR: i32 = 1;
 /// 输出缓冲区不够：`out.len` 回填所需字节数，宿主扩容后重试。
+#[cfg(feature = "ffi")]
 pub const STATUS_TOO_SMALL: i32 = 2;
 /// 宿主调用了本插件不认识的 op：插件必须**原样返回这个码**，而不是崩溃。
+#[cfg(feature = "ffi")]
 pub const STATUS_UNSUPPORTED: i32 = 3;
 /// **挂起**（M2）：入站回调（`OP_CALLBACK`）告诉宿主"结果稍后经 `ctx_fulfill` 到达"。
 ///
@@ -217,14 +277,17 @@ pub const STATUS_UNSUPPORTED: i32 = 3;
 /// 例外是 [`CtxStreamPushFn`]：宿主用同一个码告诉提供者"窗口满了，等 credit"。
 /// 用**状态码**而不是载荷里的标记（如 `{"pending":true}`）表达挂起，
 /// 是为了让"合法返回值恰好长得像标记"在结构上不可能发生。
+#[cfg(feature = "ffi")]
 pub const STATUS_PENDING: i32 = 4;
 /// **流已经不在了**（ADR 0001 §5）：[`CtxStreamPushFn`] 在"这次派发已经没有对应的流"
 /// （消费者离场 / 流已收尾 / 插件已卸载）时返回它。
 ///
 /// 它不是错误：提供者应当**停手并收尾**（重复的 `ctx_stream_close` 也是幂等的）。
+#[cfg(feature = "ffi")]
 pub const STATUS_STREAM_GONE: i32 = 5;
 
 /// 一段只读字节。归属见模块头部说明：**永远由调用方拥有**。
+#[cfg(feature = "ffi")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Blob {
@@ -232,6 +295,7 @@ pub struct Blob {
     pub len: usize,
 }
 
+#[cfg(feature = "ffi")]
 impl Blob {
     pub const EMPTY: Blob = Blob {
         ptr: std::ptr::null(),
@@ -288,6 +352,7 @@ impl Blob {
 }
 
 /// 宿主提供的输出缓冲区。
+#[cfg(feature = "ffi")]
 #[repr(C)]
 pub struct Out {
     pub ptr: *mut u8,
@@ -296,6 +361,7 @@ pub struct Out {
     pub len: usize,
 }
 
+#[cfg(feature = "ffi")]
 impl Out {
     /// 把 `bytes` 写出去。缓冲区不够时回填所需长度并返回 `STATUS_TOO_SMALL`。
     ///
@@ -328,6 +394,7 @@ impl Out {
 /// ——越过 `size` 读字段就是读取未分配内存。引用必须覆盖完整结构；
 /// `sdk::attach` 的 copy-on-attach 会保证这一点。这两个机制合起来保证了
 /// "新插件 + 旧宿主"与"旧插件 + 新宿主"两个方向都不会崩，只会优雅降级。
+#[cfg(feature = "ffi")]
 #[repr(C)]
 #[derive(Default)]
 pub struct HostApi {
@@ -427,6 +494,7 @@ pub struct HostApi {
     pub ctx_stream_fail_payload: Option<CtxStreamFailFn>,
 }
 
+#[cfg(feature = "ffi")]
 impl HostApi {
     /// 安全地读一个尾追加字段：`size` 不够就当作"宿主不支持"。
     ///
@@ -461,6 +529,7 @@ impl HostApi {
 ///
 /// 注意尾部字段是可选的扩展位：宿主用 `size` 判断字段是否存在，
 /// 所以**只能往尾部追加**，永远不要改动已有字段的顺序或类型。
+#[cfg(feature = "ffi")]
 #[repr(C)]
 pub struct PluginDesc {
     pub abi_version: u32,
@@ -492,6 +561,7 @@ pub struct PluginDesc {
     pub tail_reserved: u32,
 }
 
+#[cfg(feature = "ffi")]
 impl PluginDesc {
     /// 按 `size` 安全地读一个**尾追加**字段（附录 A）。
     ///
@@ -534,16 +604,19 @@ impl PluginDesc {
 /// `PluginDesc` 尾追加字段**不是**破坏性变更，v1 插件照常加载（G14）。
 /// 这个数一旦发布就永远不能变：它不引用任何宿主侧类型/别名，插件与宿主
 /// 各自编译也得到同一个值。
+#[cfg(feature = "ffi")]
 pub const PLUGIN_DESC_PREFIX_SIZE: usize = std::mem::offset_of!(PluginDesc, call)
     + std::mem::size_of::<unsafe extern "C" fn(u64, u32, Blob, Blob, *mut Out)>();
 
 /// 插件入口符号签名。
+#[cfg(feature = "ffi")]
 pub type EntryFn = unsafe extern "C" fn() -> *const PluginDesc;
 
 /// `PluginDesc.id` 的可读化（诊断用）。
 ///
 /// # Safety
 /// `desc` 必须指向一个仍然有效的 `PluginDesc`，且 `id` 为合法 UTF-8。
+#[cfg(feature = "ffi")]
 #[deprecated(
     since = "0.1.3",
     note = "未校验 UTF-8 且无内部调用；请直接读取 `(*desc).id.try_as_str()`，将在 0.2 移除"
@@ -557,6 +630,7 @@ pub unsafe fn plugin_id(desc: *const PluginDesc) -> String {
 ///
 /// # Safety
 /// `s` 要么为空，要么指向一个以 NUL 结尾、在返回的 `Blob` 使用期间保持有效的 C 字符串。
+#[cfg(feature = "ffi")]
 pub unsafe fn cstr_to_blob(s: *const c_char) -> Blob {
     if s.is_null() {
         return Blob::EMPTY;

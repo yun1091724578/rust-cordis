@@ -355,7 +355,11 @@ impl Tools for ToolsImpl {
         };
         target
             .0
-            .call(None, "call".to_string(), input)
+            .call(
+                cordis_core::CallContext::detached(None),
+                "call".to_string(),
+                input,
+            )
             .await
             .map_err(|err| err.to_string())
     }

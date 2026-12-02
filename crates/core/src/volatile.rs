@@ -188,6 +188,10 @@ impl Plugin for VolatilePlugin {
         self.inner.inject()
     }
 
+    fn optional_inject(&self) -> Vec<String> {
+        self.inner.optional_inject()
+    }
+
     fn validate(&self, raw: Config) -> std::result::Result<Config, crate::ValidationError> {
         self.inner.validate(raw)
     }

@@ -167,7 +167,7 @@ impl ExternService for PanickingService {
 
     fn call(
         &self,
-        _caller_meta: Option<Config>,
+        _call_ctx: CallContext,
         _method: String,
         _args: Config,
     ) -> BoxFuture<Result<Config>> {

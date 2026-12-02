@@ -335,7 +335,7 @@ impl ExternService for ValueProvider {
 
     fn call(
         &self,
-        _caller_meta: Option<Config>,
+        _call_ctx: cordis_core::CallContext,
         method: String,
         _args: Config,
     ) -> BoxFuture<Result<Config>> {
@@ -366,7 +366,7 @@ impl ExternService for ChunkProvider {
 
     fn call(
         &self,
-        _caller_meta: Option<Config>,
+        _call_ctx: cordis_core::CallContext,
         _method: String,
         _args: Config,
     ) -> BoxFuture<Result<Config>> {
@@ -375,7 +375,7 @@ impl ExternService for ChunkProvider {
 
     fn call_stream(
         &self,
-        _caller_meta: Option<Config>,
+        _call_ctx: cordis_core::CallContext,
         _method: String,
         _args: Config,
         sink: StreamSink,
@@ -467,7 +467,7 @@ impl ExternService for SlowProvider {
 
     fn call(
         &self,
-        _caller_meta: Option<Config>,
+        _call_ctx: cordis_core::CallContext,
         _method: String,
         _args: Config,
     ) -> BoxFuture<Result<Config>> {
@@ -476,7 +476,7 @@ impl ExternService for SlowProvider {
 
     fn call_stream(
         &self,
-        _caller_meta: Option<Config>,
+        _call_ctx: cordis_core::CallContext,
         _method: String,
         _args: Config,
         sink: StreamSink,
@@ -599,7 +599,7 @@ impl ExternService for CancelRaceProvider {
 
     fn call(
         &self,
-        _caller_meta: Option<Config>,
+        _call_ctx: cordis_core::CallContext,
         _method: String,
         _args: Config,
     ) -> BoxFuture<Result<Config>> {
@@ -608,7 +608,7 @@ impl ExternService for CancelRaceProvider {
 
     fn call_stream(
         &self,
-        _caller_meta: Option<Config>,
+        _call_ctx: cordis_core::CallContext,
         _method: String,
         _args: Config,
         sink: StreamSink,
@@ -808,7 +808,7 @@ async fn call_iface_stream_async_failure_preserves_concrete_error_type() {
         }
         fn call(
             &self,
-            _caller_meta: Option<Config>,
+            _call_ctx: cordis_core::CallContext,
             _method: String,
             _args: Config,
         ) -> BoxFuture<Result<Config>> {
@@ -816,7 +816,7 @@ async fn call_iface_stream_async_failure_preserves_concrete_error_type() {
         }
         fn call_stream(
             &self,
-            _caller_meta: Option<Config>,
+            _call_ctx: cordis_core::CallContext,
             _method: String,
             _args: Config,
             _sink: StreamSink,
@@ -922,7 +922,7 @@ async fn custom_stream_window_and_async_stream_precheck_and_t1_tracing() {
         }
         fn call(
             &self,
-            _caller_meta: Option<Config>,
+            _call_ctx: cordis_core::CallContext,
             _method: String,
             _args: Config,
         ) -> BoxFuture<Result<Config>> {
@@ -935,7 +935,7 @@ async fn custom_stream_window_and_async_stream_precheck_and_t1_tracing() {
         }
         fn call_stream(
             &self,
-            _caller_meta: Option<Config>,
+            _call_ctx: cordis_core::CallContext,
             _method: String,
             _args: Config,
             sink: StreamSink,

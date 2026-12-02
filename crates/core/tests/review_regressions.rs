@@ -1770,7 +1770,7 @@ async fn async_call_iface_stream_provider_panic_reports_err_not_silent_eof() {
         }
         fn call(
             &self,
-            _caller_meta: Option<Config>,
+            _call_ctx: cordis_core::CallContext,
             _method: String,
             _args: Config,
         ) -> cordis_core::BoxFuture<cordis_core::Result<Config>> {
@@ -1778,7 +1778,7 @@ async fn async_call_iface_stream_provider_panic_reports_err_not_silent_eof() {
         }
         fn call_stream(
             &self,
-            _caller_meta: Option<Config>,
+            _call_ctx: cordis_core::CallContext,
             _method: String,
             _args: Config,
             sink: cordis_core::StreamSink,
@@ -1866,7 +1866,7 @@ async fn call_iface_stream_propagates_caller_uid_during_sync_call_stream() {
         }
         fn call(
             &self,
-            _caller_meta: Option<Config>,
+            _call_ctx: cordis_core::CallContext,
             _method: String,
             _args: Config,
         ) -> cordis_core::BoxFuture<cordis_core::Result<Config>> {
@@ -1874,7 +1874,7 @@ async fn call_iface_stream_propagates_caller_uid_during_sync_call_stream() {
         }
         fn call_stream(
             &self,
-            _caller_meta: Option<Config>,
+            _call_ctx: cordis_core::CallContext,
             _method: String,
             _args: Config,
             sink: cordis_core::StreamSink,
@@ -2538,7 +2538,7 @@ async fn r3_p3_call_iface_stream_nested_root_and_correlated_call_iface_caller_ui
         }
         fn call(
             &self,
-            _caller_meta: Option<Config>,
+            _call_ctx: cordis_core::CallContext,
             _method: String,
             _args: Config,
         ) -> cordis_core::BoxFuture<cordis_core::Result<Config>> {
@@ -2550,7 +2550,7 @@ async fn r3_p3_call_iface_stream_nested_root_and_correlated_call_iface_caller_ui
         }
         fn call_stream(
             &self,
-            _caller_meta: Option<Config>,
+            _call_ctx: cordis_core::CallContext,
             _method: String,
             _args: Config,
             sink: cordis_core::StreamSink,
@@ -2580,7 +2580,7 @@ async fn r3_p3_call_iface_stream_nested_root_and_correlated_call_iface_caller_ui
         }
         fn call(
             &self,
-            _caller_meta: Option<Config>,
+            _call_ctx: cordis_core::CallContext,
             _method: String,
             _args: Config,
         ) -> cordis_core::BoxFuture<cordis_core::Result<Config>> {
@@ -2588,7 +2588,7 @@ async fn r3_p3_call_iface_stream_nested_root_and_correlated_call_iface_caller_ui
         }
         fn call_stream(
             &self,
-            _caller_meta: Option<Config>,
+            _call_ctx: cordis_core::CallContext,
             _method: String,
             _args: Config,
             sink: cordis_core::StreamSink,

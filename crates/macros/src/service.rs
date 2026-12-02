@@ -294,9 +294,16 @@ fn expand_service(item: ItemTrait, name: String, version: u32) -> syn::Result<To
                 #(#takes)*
                 let value = inner.#call(#(#binds),*)
                     .await
-                    .map_err(|err| ::cordis::typed::service::returned_error(
-                        #companion::NAME, method.as_str(), err,
-                    ))?;
+                    .map_err(|err| {
+                        use ::cordis::typed::service::{
+                            ErrorAdapter, IntoServiceDisplayError, IntoServiceErrorPayload,
+                            IntoServiceStdError,
+                        };
+                        // 三档 autoref 专化均采用 `&self`，接收者依次为 `&&&A`（ErrorPayload / Error）、
+                        // `&&A`（std::error::Error）、`&A`（Display），因此调用端必须从 `&&&` 起步逐层解引用。
+                        (&&&ErrorAdapter::new(err))
+                            .convert_service_error(#companion::NAME, method.as_str())
+                    })?;
                 ::cordis::typed::service::reply(#companion::NAME, method.as_str(), value)
             }
         }
@@ -405,7 +412,7 @@ fn expand_service(item: ItemTrait, name: String, version: u32) -> syn::Result<To
 
             fn call(
                 &self,
-                _caller_meta: ::core::option::Option<::cordis::core::Config>,
+                _call_ctx: ::cordis::core::CallContext,
                 method: ::std::string::String,
                 args: ::cordis::core::Config,
             ) -> ::cordis::core::BoxFuture<::cordis::core::Result<::cordis::core::Config>> {

@@ -79,9 +79,9 @@ use cordis_abi::{
     STATUS_UNSUPPORTED,
 };
 use cordis_core::{
-    BoxFuture, CancelToken, CleanupErrorKind, Config, Ctx, Disposable, Dyn, Error, ExternService,
-    ExternValue, Fiber, Inject, Level, Next, Plugin, PluginKey, PushOutcome, Result, Ret,
-    StreamObserver, StreamOutcome, StreamSink,
+    BoxFuture, CallContext, CallOptions, CancelToken, CleanupErrorKind, Config, Ctx, Disposable,
+    Dyn, Error, ExternService, ExternValue, Fiber, Inject, Level, Next, Plugin, PluginKey,
+    PushOutcome, Result, Ret, StreamObserver, StreamOutcome, StreamSink,
 };
 use serde_json::{json, Value};
 use std::any::Any;
@@ -117,6 +117,8 @@ type DeferredOutboundQueue = Mutex<Vec<(Outbound, Arc<AtomicBool>)>>;
 
 #[derive(Clone)]
 struct Instance {
+    /// 本实例在句柄表中的根句柄（由 [`Slab::insert`] 写入，用于 `OP_CANCEL` 等宿主主动回投）。
+    handle: u64,
     ctx: Ctx,
     call: CallFn,
     /// 插件在 `PluginDesc.error_format` 里声明的结构化错误能力（0 = 纯文本）。
@@ -375,16 +377,13 @@ struct Slab {
 type KeepaliveOwner = Arc<dyn Any + Send + Sync>;
 
 impl Slab {
-    fn insert(&mut self, instance: Instance, owner: Option<KeepaliveOwner>) -> u64 {
+    fn insert(&mut self, mut instance: Instance, owner: Option<KeepaliveOwner>) -> u64 {
         self.generation = self.generation.wrapping_add(1).max(1);
         let generation = self.generation;
         let index = match self.free.pop() {
-            Some(index) => {
-                self.slots[index] = Some((generation, instance, owner));
-                index
-            }
+            Some(index) => index,
             None => {
-                self.slots.push(Some((generation, instance, owner)));
+                self.slots.push(None);
                 self.slots.len() - 1
             }
         };
@@ -395,7 +394,10 @@ impl Slab {
             index < (1usize << 31),
             "实例槽位号 {index} 溢出位布局（bits[62:32]）"
         );
-        Self::handle(index, generation)
+        let handle = Self::handle(index, generation);
+        instance.handle = handle;
+        self.slots[index] = Some((generation, instance, owner));
+        handle
     }
 
     fn get(&self, handle: u64) -> Option<Instance> {
@@ -494,6 +496,7 @@ fn register_instance_with_keepalive(
     // 语义不变——none 仍然表示"没有库需要保活"。
     let weak = keepalive.as_ref().map(Arc::downgrade);
     let instance = Instance {
+        handle: 0,
         ctx,
         call,
         error_format,
@@ -920,15 +923,27 @@ impl StreamObserver for HostStreamObserver {
         for on_credit in waiting {
             deliver_stream_credit_gone(self.handle, self.dispatch_id, on_credit, outcome);
         }
-        // ② 流结束 ⇒ 这次派发结束（`remove` 幂等：宿主自己收回的路径早已摘过）。
+        // ② 流结束 ⇒ 这次派发结束：
+        // - Abandoned（消费者丢弃流）：走统一取消树 `drain_dispatch_tree`，
+        //   既级联取消该流挂接的后代派发，又向沉默/阻塞中的 T2 提供者投递 `OP_CANCEL`；
+        //   （若实例已进入关闭态则由 teardown 排水接管，避免与 `OP_DISPOSE` 竞态）；
+        // - Closed / Failed：自然或错误收尾，幂等摘除自身记录即可。
         let instance = instances().read().unwrap().get(self.handle);
         if let Some(instance) = instance {
-            let removed = instance
-                .dispatches
-                .lock()
-                .unwrap()
-                .remove(&self.dispatch_id);
-            drop(removed);
+            if matches!(outcome, StreamOutcome::Abandoned) {
+                let payload = ErrorPayload::new(stream_outcome_message(outcome))
+                    .with_code("host_cancel")
+                    .with_category("cancel")
+                    .with_certainty("unknown");
+                let _ = drain_dispatch_tree(&instance, self.dispatch_id, &payload);
+            } else {
+                let removed = instance
+                    .dispatches
+                    .lock()
+                    .unwrap()
+                    .remove(&self.dispatch_id);
+                drop(removed);
+            }
         }
     }
 }
@@ -1361,7 +1376,7 @@ fn drain_dispatch_tree(instance: &Instance, root: u64, payload: &ErrorPayload) -
         }
         for id in victims {
             if let Some(record) = table.remove(&id) {
-                removed.push(record);
+                removed.push((id, record));
             }
         }
         drop(table);
@@ -1378,7 +1393,7 @@ fn drain_dispatch_tree(instance: &Instance, root: u64, payload: &ErrorPayload) -
         }
     }
     let count = removed.len();
-    for mut record in removed {
+    for (victim_id, mut record) in removed {
         if let Some(sink) = &record.stream {
             sink.fail_error(payload.clone());
         }
@@ -1388,6 +1403,8 @@ fn drain_dispatch_tree(instance: &Instance, root: u64, payload: &ErrorPayload) -
         if _active.lease.is_ok() {
             if let Some(outbound) = record.outbound {
                 deliver_abort_direct(instance, outbound, payload);
+            } else {
+                deliver_cancel_direct(instance, victim_id, payload);
             }
         }
         // `record.frame` 随记录一起被丢：剩余链的 future 在这里释放。
@@ -2540,6 +2557,10 @@ pub struct LoadedPlugin {
     name: String,
     source: PathBuf,
     inject: Inject,
+    /// `OP_CAPABILITIES` 查询到的静态可选依赖（旧插件 `STATUS_UNSUPPORTED` ⇒ 空）。
+    optional_inject: Vec<String>,
+    /// `OP_CAPABILITIES` 查询到的自述诊断版本（旧插件 ⇒ `None`）。
+    version: Option<String>,
     /// v2 尾追加：`provision` 声明（v1 插件 ⇒ 空 = 未声明）。
     provision: Vec<String>,
     /// 配置 schema（冻结前缀字段；非法/空 ⇒ `None`）。
@@ -2651,6 +2672,7 @@ impl LoadedPlugin {
         // 不匹配就不登记，之后每次 call 都会显式失败。
         unsafe { (prefix.attach)(&HOST_API) };
         let call = prefix.call;
+        let (optional_inject, version) = query_capabilities(call, error_format);
 
         Ok(LoadedPlugin {
             library: Arc::new(LoadedLibrary {
@@ -2662,6 +2684,8 @@ impl LoadedPlugin {
             name: id,
             source: path,
             inject: parse_inject(&inject_json),
+            optional_inject,
+            version,
             provision: parse_provision(&provision_json),
             schema,
             schema_error,
@@ -2848,6 +2872,16 @@ impl LoadedPlugin {
         &self.provision
     }
 
+    /// 插件声明的静态可选依赖（经 `OP_CAPABILITIES` 预挂载读取；旧插件 ⇒ 空）。
+    pub fn optional_inject(&self) -> &[String] {
+        &self.optional_inject
+    }
+
+    /// 插件自述的诊断版本（经 `OP_CAPABILITIES` 读取；旧插件 ⇒ `None`）。
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+
     /// 插件自述的配置 schema（合法 JSON 对象；未声明/非法 ⇒ `None`）。
     pub fn schema(&self) -> Option<&str> {
         self.schema.as_deref()
@@ -2892,6 +2926,14 @@ impl Plugin for LoadedPlugin {
 
     fn inject(&self) -> Inject {
         self.inject.clone()
+    }
+
+    fn optional_inject(&self) -> Vec<String> {
+        self.optional_inject.clone()
+    }
+
+    fn version(&self) -> Option<&str> {
+        self.version.as_deref()
     }
 
     /// ABI 的 provision 声明（M5）：来自 `PluginDesc.provision` 尾字段
@@ -3823,12 +3865,50 @@ pub const CAPABILITY_ORIGIN: &str = "plugin-self-description";
 /// 三项都是**静态能力**：原生插件从 `Plugin` 上读，ABI 插件从 `PluginDesc`（inject /
 /// provision）与 `OP_VOLATILE_PATHS`（volatile，约定句柄 0）读——
 /// 因此 [`probe_capabilities`] 不需要挂载、也不需要实例。
+/// 跨 ABI 查询扩展静态能力（`OP_CAPABILITIES`，句柄 0 预挂载可读）：
+/// - `optionalInject`: 可选依赖服务名列表；
+/// - `version`: 插件自述诊断版本（非 ABI 授权）。
+///
+/// 旧插件返回 `STATUS_UNSUPPORTED` 时静默回退为空声明，保持 ABI v1 前向兼容。
+fn query_capabilities(call: CallFn, error_format: u32) -> (Vec<String>, Option<String>) {
+    match unsafe { call_op_read(call, 0, cordis_abi::OP_CAPABILITIES, "", error_format) } {
+        Ok(CallOutcome::Ok(value)) => {
+            let optional_inject = value
+                .get("optionalInject")
+                .and_then(|v| v.as_array())
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let version = value
+                .get("version")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            (optional_inject, version)
+        }
+        Ok(CallOutcome::Unsupported) => (Vec::new(), None),
+        Ok(CallOutcome::Err(payload)) => {
+            eprintln!("[cordis] 插件扩展能力查询失败: {}", payload.error);
+            (Vec::new(), None)
+        }
+        Err(message) => {
+            eprintln!("[cordis] 插件扩展能力查询出错: {message}");
+            (Vec::new(), None)
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Capabilities {
     pub plugin: String,
     /// 插件自述的可选版本（诊断/身份用，不是 ABI 授权）。
     pub version: Option<String>,
     pub inject: Vec<String>,
+    /// 插件自述的静态可选依赖（私有字段，通过 [`Capabilities::optional_inject`] 读取）。
+    optional_inject: Vec<String>,
     pub provision: Vec<String>,
     pub volatile: Vec<String>,
     /// 插件自述的配置 schema；`None` = 未声明或不是合法 JSON 对象。
@@ -3855,11 +3935,17 @@ impl Capabilities {
                 .iter()
                 .map(|(name, _)| name.to_string())
                 .collect(),
+            optional_inject: plugin.optional_inject(),
             provision: plugin.provision(),
             volatile: plugin.volatile_paths(),
             schema: schema.text,
             schema_error: schema.error,
         }
+    }
+
+    /// 插件自述的静态可选依赖（不阻塞挂载，也不参与声明级环检测）。
+    pub fn optional_inject(&self) -> &[String] {
+        &self.optional_inject
     }
 
     /// 插件自述的配置 schema（合法 JSON 对象时返回原文）。
@@ -3975,14 +4061,16 @@ impl Capabilities {
                 Vec::new()
             }
         };
+        let error_format = PluginDesc::error_format_at(desc);
+        let (optional_inject, version) = query_capabilities(prefix.call, error_format);
         let schema = schema_from_blob(prefix.schema);
         Self {
             plugin: blob_as_bytes(prefix.id, "PluginDesc.id")
                 .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
                 .unwrap_or_default(),
-            // 冻结的 PluginDesc 没有 semver 字段；sidecar 版本不会从这里冒充。
-            version: None,
+            version,
             inject,
+            optional_inject,
             provision: parse_provision(&provision),
             volatile,
             schema: schema.text,

@@ -88,7 +88,7 @@ impl crate::ExternService for CheckService {
 
     fn call(
         &self,
-        _caller_meta: Option<Config>,
+        _call_ctx: crate::CallContext,
         _method: String,
         _args: Config,
     ) -> BoxFuture<Result<Config>> {
@@ -237,7 +237,7 @@ async fn call_iface_stream_propagates_correlation_id_sync_and_async() {
 
         fn call(
             &self,
-            _caller_meta: Option<Config>,
+            _call_ctx: crate::CallContext,
             _method: String,
             _args: Config,
         ) -> BoxFuture<Result<Config>> {
@@ -246,7 +246,7 @@ async fn call_iface_stream_propagates_correlation_id_sync_and_async() {
 
         fn call_stream(
             &self,
-            _caller_meta: Option<Config>,
+            _call_ctx: crate::CallContext,
             _method: String,
             _args: Config,
             sink: crate::StreamSink,

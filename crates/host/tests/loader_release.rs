@@ -116,7 +116,7 @@ impl ExternService for CtxAdapter {
 
     fn call(
         &self,
-        _caller_meta: Option<Config>,
+        _call_ctx: cordis_core::CallContext,
         method: String,
         _args: Config,
     ) -> BoxFuture<Result<Config, Error>> {

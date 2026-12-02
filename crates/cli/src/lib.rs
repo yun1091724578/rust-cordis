@@ -16,7 +16,9 @@ use cordis_host::loader::{
     load_with_source, CorrelatedPendingRow, FailedRow, InterpolationMode, LoaderConfig,
     LoaderState, PendingRow, PluginSource,
 };
-use cordis_host::patch::{apply_entry_patches, parse_entries, parse_inject, parse_patches, Entry};
+use cordis_host::patch::{
+    apply_entry_patches, merge_effective_inject, parse_entries, parse_patches, Entry,
+};
 use cordis_host::{
     set_lifecycle_policy_for, set_method_allow_list_for, set_startup_policy_for,
     FailureDisposition, MethodAllowList, StartupPolicy,
@@ -221,8 +223,10 @@ pub struct CapabilityRow {
     pub uid: u64,
     /// 已暂存副本的内容哈希（非文件来源为 `builtin`，读取失败为 `unavailable: ...`）。
     pub sha256: String,
-    /// 插件声明与行级 inject 合并后的消费面（升序去重）。
+    /// 插件声明与行级 inject 合并后的必需消费面（升序去重）。
     pub inject: Vec<String>,
+    /// 插件声明与行级 inject 合并后的可选消费面（升序去重，与 required 冲突时归 required）。
+    pub inject_optional: Vec<String>,
     /// 插件声明能安装的 key（升序去重）。
     pub provision: Vec<String>,
     /// 插件自述的**配置** schema（不是服务 IO schema）。
@@ -247,6 +251,10 @@ impl CapabilityRow {
             self.label, self.plugin, uid, self.sha256
         ));
         out.push_str(&format!("  inject: {}\n", list(&self.inject)));
+        out.push_str(&format!(
+            "  inject optional: {}\n",
+            list(&self.inject_optional)
+        ));
         out.push_str(&format!("  provision: {}\n", list(&self.provision)));
         let schema = self.schema.as_deref().map(compact_json);
         out.push_str(&format!(
@@ -280,6 +288,7 @@ impl CapabilityRow {
             "uid": self.uid,
             "sha256": self.sha256,
             "inject": self.inject,
+            "inject_optional": self.inject_optional,
             "provision": self.provision,
             "schema": self.schema,
             "iface_spec_sha256": self.iface_spec_sha256,
@@ -499,29 +508,17 @@ pub fn inspect_entries(entries: &[Entry], search: &[PathBuf]) -> Result<InspectR
     {
         let caps = cordis_host::probe_capabilities_in(Path::new(&entry.name), search)
             .map_err(|err| format!("第 {} 行（{label}）探测失败: {err}", index + 1))?;
-        // 与装载器共用同一份解析：`{required, optional}` 是**声明形状**，
-        // 不能把两个键名当成服务名。
+        // 与装载器共用同一份合并口径：合并插件声明（required + optional）与行级 inject。
         let schema = caps.schema().map(str::to_string);
         let schema_error = caps.schema_error().map(str::to_string);
-        let mut required = caps.inject;
-        let mut optional = Vec::new();
-        if let Some(declared) = &entry.inject {
-            let parsed = parse_inject(declared).map_err(|err| {
-                format!("第 {} 行（{label}）的 inject 声明无效: {err}", index + 1)
-            })?;
-            required.extend(parsed.required.into_iter().map(|(name, _)| name));
-            optional.extend(parsed.optional);
-        }
-        required.sort();
-        required.dedup();
-        optional.retain(|name| !required.contains(name));
-        optional.sort();
-        optional.dedup();
-
-        let mut inject = required.clone();
-        inject.extend(optional.iter().cloned());
-        inject.sort();
-        inject.dedup();
+        let effective =
+            merge_effective_inject(&caps.inject, caps.optional_inject(), entry.inject.as_ref())
+                .map_err(|err| {
+                    format!("第 {} 行（{label}）的 inject 声明无效: {err}", index + 1)
+                })?;
+        let inject = effective.all();
+        let required = effective.required;
+        let optional = effective.optional;
 
         // 审计面用**原始 artifact**：解析不到（例如测试注入的假源）时保留配置里的
         // 名字，`Provenance` 会明确显示 `missing/manifest`，而不是拒绝整个 inspect。
@@ -1086,6 +1083,7 @@ impl RunSession {
                         .expect("loader capability row must carry a string sha256")
                         .to_string(),
                     inject: string_list(&row["inject"]),
+                    inject_optional: string_list(&row["optionalInject"]),
                     provision: string_list(&row["provision"]),
                     schema: row["schema"].as_str().map(str::to_string),
                     volatile: string_list(&row["volatile"]),

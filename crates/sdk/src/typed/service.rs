@@ -78,6 +78,122 @@ pub fn returned_error<E: std::fmt::Display>(service: &str, method: &str, err: E)
     format!("service \"{service}\" 的方法 \"{method}\" 返回错误: {err}").into()
 }
 
+/// 保留错误链的 typed 服务业务错误包装（用于 `E: std::error::Error + Send + Sync + 'static`）。
+#[derive(Debug)]
+struct ServiceReturnedError<E> {
+    message: String,
+    source: E,
+}
+
+impl<E> std::fmt::Display for ServiceReturnedError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for ServiceReturnedError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// 保留装箱动态错误内层具体类型的包装（用于 `E = cordis_core::Error`）。
+#[derive(Debug)]
+struct BoxedServiceReturnedError {
+    message: String,
+    source: Error,
+}
+
+impl std::fmt::Display for BoxedServiceReturnedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BoxedServiceReturnedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+/// `#[cordis::service]` 宏使用的 autoref 特化载体：不收紧 `E: Display` 约束，
+/// 同时无损保留 `ErrorPayload`、`cordis_core::Error` 以及任意 `std::error::Error` 的 source 链。
+pub struct ErrorAdapter<E>(std::cell::RefCell<Option<E>>);
+
+impl<E> ErrorAdapter<E> {
+    pub fn new(err: E) -> Self {
+        Self(std::cell::RefCell::new(Some(err)))
+    }
+}
+
+pub trait IntoServiceErrorPayload {
+    fn convert_service_error(&self, service: &str, method: &str) -> Error;
+}
+
+impl IntoServiceErrorPayload for &&ErrorAdapter<cordis_core::ErrorPayload> {
+    fn convert_service_error(&self, service: &str, method: &str) -> Error {
+        let mut payload = self
+            .0
+            .borrow_mut()
+            .take()
+            .expect("ErrorAdapter::convert_service_error called once");
+        payload.error = format!(
+            "service \"{service}\" 的方法 \"{method}\" 返回错误: {}",
+            payload.error
+        );
+        Box::new(payload)
+    }
+}
+
+impl IntoServiceErrorPayload for &&ErrorAdapter<Error> {
+    fn convert_service_error(&self, service: &str, method: &str) -> Error {
+        let err = self
+            .0
+            .borrow_mut()
+            .take()
+            .expect("ErrorAdapter::convert_service_error called once");
+        let message = format!("service \"{service}\" 的方法 \"{method}\" 返回错误: {err}");
+        Box::new(BoxedServiceReturnedError {
+            message,
+            source: err,
+        })
+    }
+}
+
+pub trait IntoServiceStdError {
+    fn convert_service_error(&self, service: &str, method: &str) -> Error;
+}
+
+impl<E: std::error::Error + Send + Sync + 'static> IntoServiceStdError for &ErrorAdapter<E> {
+    fn convert_service_error(&self, service: &str, method: &str) -> Error {
+        let err = self
+            .0
+            .borrow_mut()
+            .take()
+            .expect("ErrorAdapter::convert_service_error called once");
+        let message = format!("service \"{service}\" 的方法 \"{method}\" 返回错误: {err}");
+        Box::new(ServiceReturnedError {
+            message,
+            source: err,
+        })
+    }
+}
+
+pub trait IntoServiceDisplayError {
+    fn convert_service_error(&self, service: &str, method: &str) -> Error;
+}
+
+impl<E: std::fmt::Display> IntoServiceDisplayError for ErrorAdapter<E> {
+    fn convert_service_error(&self, service: &str, method: &str) -> Error {
+        let err = self
+            .0
+            .borrow_mut()
+            .take()
+            .expect("ErrorAdapter::convert_service_error called once");
+        returned_error(service, method, err)
+    }
+}
+
 /// 方法名不存在：**列出可用方法**（可执行的诊断，与 `Ctx::call_iface` 同一口径）。
 pub fn unknown_method(service: &str, method: &str, known: &[&str]) -> Error {
     format!("service \"{service}\" 没有方法 \"{method}\"；可用方法: {known:?}").into()

@@ -1060,7 +1060,7 @@ async fn native_stream_unpolled_drop_releases_resources_before_signaling_close()
 
         fn call(
             &self,
-            _caller_meta: Option<Config>,
+            _call_ctx: cordis_core::CallContext,
             _method: String,
             _args: Config,
         ) -> BoxFuture<Result<Config>> {
@@ -1069,7 +1069,7 @@ async fn native_stream_unpolled_drop_releases_resources_before_signaling_close()
 
         fn call_stream(
             &self,
-            _caller_meta: Option<Config>,
+            _call_ctx: cordis_core::CallContext,
             _method: String,
             _args: Config,
             _sink: StreamSink,

@@ -890,11 +890,14 @@ pub struct Fiber {
     /// 只写引用里的值——引用身份稳定正是这个机制的全部意义。
     volatile: Mutex<crate::volatile::VolatileTable>,
     inject: Mutex<Inject>,
-    /// 行级 `inject: { optional: [...] }`：不参与激活判定，但声明了访问意图。
+    /// 插件声明与行级 `inject: { optional: [...] }` 合并后的可选依赖：不参与激活判定，但声明了访问意图。
     ///
     /// `ctx.require` 在服务缺席时因此报 `Inactive`（已声明、未就绪），而不是
     /// `NoInject`（从未声明）；`ctx.get` 本来就允许探测，无需声明。
     optional_inject: Mutex<HashSet<Box<str>>>,
+    /// `internal/plugin` 挂载观察阶段结束后立即封闭依赖声明集合（`true`），
+    /// 彻底禁止在 `apply()` 运行期通过 `add_inject` / `add_optional_inject` 扩容访问面。
+    inject_sealed: AtomicBool,
     pub runtime: Option<Arc<Runtime>>,
     /// 已解析的依赖实现（JS 的 `_store`）。**实时表**，epoch 由它 + `revision` 算出。
     deps: Mutex<HashMap<Box<str>, Arc<Impl>>>,
@@ -1016,6 +1019,7 @@ impl Fiber {
             volatile: Mutex::new(crate::volatile::VolatileTable::new()),
             inject: Mutex::new(Inject::default()),
             optional_inject: Mutex::new(HashSet::new()),
+            inject_sealed: AtomicBool::new(true),
             runtime: None,
             deps: Mutex::new(HashMap::new()),
             // 根 fiber 的提交视图是**空表而不是 `None`**（`fiber.ts:204`
@@ -1072,6 +1076,7 @@ impl Fiber {
         parent: &Ctx,
         config: Config,
         inject: Inject,
+        optional_inject: Vec<String>,
         runtime: Option<Arc<Runtime>>,
         store: &Arc<Store>,
         host_label: Option<Arc<str>>,
@@ -1084,6 +1089,12 @@ impl Fiber {
         for (name, entry) in inject.0.iter() {
             if !entry.is_null() {
                 declare = crate::scope::Scope::child(&declare, name.clone(), entry.clone());
+            }
+        }
+        let mut optional_set: HashSet<Box<str>> = HashSet::new();
+        for name in optional_inject {
+            if !inject.contains(&name) {
+                optional_set.insert(name.into_boxed_str());
             }
         }
         let ctx = parent.extend_with(parent.intercept.clone(), declare);
@@ -1109,7 +1120,8 @@ impl Fiber {
             resolved: Mutex::new(Config::Null),
             volatile: Mutex::new(crate::volatile::VolatileTable::new()),
             inject: Mutex::new(inject),
-            optional_inject: Mutex::new(HashSet::new()),
+            optional_inject: Mutex::new(optional_set),
+            inject_sealed: AtomicBool::new(false),
             runtime: runtime.clone(),
             deps: Mutex::new(HashMap::new()),
             // 新 fiber 尚未激活：`load` 时才重拍（`fiber.ts:421` 的等价物）。
@@ -1210,7 +1222,10 @@ impl Fiber {
                 return fiber;
             }
             store.fire_plugin(&fiber);
-            // ↑ 派发之后 inject 可能已被 loader 追加过，这时候才能算依赖。
+            // 挂载前观察窗口结束：立即封闭依赖声明集合，后续运行期（含 `apply()`）
+            // 调用 `add_inject` / `add_optional_inject` 一律 fail-closed 拒绝。
+            fiber.inject_sealed.store(true, Ordering::Release);
+            // ↑ 派发之后 inject 可能已被观察者追加过，这时候才能算依赖。
             for name in fiber.inject_names() {
                 fiber.check_impl(&name);
             }
@@ -1940,15 +1955,23 @@ impl Fiber {
 
     /// 追加一条**必需**依赖声明。
     ///
-    /// **只允许在 `internal/plugin` 观察者里调用**：依赖解析在那之后立刻发生，
-    /// 之后再加不会重算。这正是 loader 行级 `inject` 的落点
-    /// （`vendor/loader/src/index.ts:129-135`），也是为什么不把 `internal/plugin`
-    /// 做成异步事件。
-    pub fn add_inject(&self, name: &str) {
+    /// **只允许在 `internal/plugin` 观察者阶段调用**；挂载观察结束后依赖集合即被封闭，
+    /// 运行期调用返回 `Err` 且不修改依赖集合（与必需冲突时自动移出 `optional_inject`）。
+    pub fn add_inject(&self, name: &str) -> std::result::Result<(), String> {
+        if self.inject_sealed.load(Ordering::Acquire) {
+            return Err(format!(
+                "fiber <{}#{}> 的依赖声明已在挂载阶段封闭，禁止运行期追加必需依赖 \"{name}\"",
+                self.name(),
+                self.uid()
+            ));
+        }
         let mut inject = self.inject.lock().unwrap();
         if !inject.contains(name) {
             inject.0.push((name.into(), Config::Null));
         }
+        drop(inject);
+        self.optional_inject.lock().unwrap().remove(name);
+        Ok(())
     }
 
     pub fn inject_names(&self) -> Vec<String> {
@@ -1962,8 +1985,23 @@ impl Fiber {
     }
 
     /// 追加一条**可选**依赖声明；不参与激活判定。
-    pub fn add_optional_inject(&self, name: &str) {
+    ///
+    /// **只允许在 `internal/plugin` 观察者阶段调用**；挂载观察结束后依赖集合即被封闭，
+    /// 运行期调用返回 `Err` 且不修改依赖集合。插件自身的可选依赖应通过 `Plugin::optional_inject`
+    /// 或行级 `inject: { optional: [...] }` 声明。
+    pub fn add_optional_inject(&self, name: &str) -> std::result::Result<(), String> {
+        if self.inject_sealed.load(Ordering::Acquire) {
+            return Err(format!(
+                "fiber <{}#{}> 的依赖声明已在挂载阶段封闭，禁止运行期追加可选依赖 \"{name}\"",
+                self.name(),
+                self.uid()
+            ));
+        }
+        if self.declares_inject(name) {
+            return Ok(());
+        }
         self.optional_inject.lock().unwrap().insert(name.into());
+        Ok(())
     }
 
     pub fn optional_inject_names(&self) -> Vec<String> {

@@ -19,6 +19,7 @@
 mod cancel;
 mod context;
 mod dyn_value;
+mod error;
 mod event;
 mod fiber;
 mod hook_scope;
@@ -30,11 +31,14 @@ mod trace;
 mod volatile;
 
 pub use cancel::CancelToken;
-pub use context::{CallerIdentity, Context, Ctx, MethodUnauthorized, ResolvedConfig};
+pub use context::{
+    CallContext, CallOptions, CallerIdentity, Context, Ctx, MethodUnauthorized, ResolvedConfig,
+};
 pub use dyn_value::{
     group, panic_message, BoxFuture, Config, Disposable, Dyn, Error, ExternService, ExternValue,
     IfaceRef, IfaceVersionMismatch, Result, ServiceFuture,
 };
+pub use error::{classify_error_code, to_error_payload, ErrorPayload};
 pub use event::{is_bailed, Args, Call, Filter, Handler, Mode, Next, Ret};
 pub use fiber::{
     BackgroundCleanupGuard, CleanupError, CleanupErrorKind, CloseReport, CloseStatus, EffectHandle,
@@ -45,9 +49,9 @@ pub use hook_scope::{ScopeAnchor, ScopePredicate};
 pub use iface::Iface;
 pub use scope::Scope;
 pub use store::{
-    unique_key, with_provision, CallAuthHook, Check, FnPlugin, GetHook, Impl, Inject, Level,
-    ListenerHook, LogSink, Plugin, PluginKey, ProvisionReport, RealmId, ResolveError, Runtime,
-    ServiceInfo, SetHook, Store, ValidationError,
+    unique_key, with_optional_inject, with_provision, CallAuthHook, Check, FnPlugin, GetHook, Impl,
+    Inject, Level, ListenerHook, LogSink, Plugin, PluginKey, ProvisionReport, RealmId,
+    ResolveError, Runtime, ServiceInfo, SetHook, Store, ValidationError,
 };
 pub use stream::{
     AsyncStream, PushOutcome, StreamError, StreamErrorKind, StreamObserver, StreamOutcome,

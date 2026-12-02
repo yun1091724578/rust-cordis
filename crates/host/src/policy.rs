@@ -597,6 +597,68 @@ impl MethodAllowList {
         self
     }
 
+    /// 桥接声明式能力与方法白名单：放行 `row_label` 调用插件自身（含 `optional_inject`）与行级
+    /// `inject` 合并后的全部声明消费服务。
+    ///
+    /// 这只是显式授权辅助，宿主仍需自己决定是否调用——未调用时白名单保持默认拒绝。
+    pub fn allow_row_declared_injects(
+        mut self,
+        row_label: impl Into<String>,
+        plugin: &dyn cordis_core::Plugin,
+        row_inject: Option<&cordis_core::Config>,
+    ) -> std::result::Result<Self, String> {
+        let plugin_required: Vec<String> = plugin
+            .inject()
+            .0
+            .iter()
+            .map(|(name, _)| name.to_string())
+            .collect();
+        let plugin_optional = plugin.optional_inject();
+        let effective =
+            crate::patch::merge_effective_inject(&plugin_required, &plugin_optional, row_inject)?;
+        let row_label = row_label.into();
+        for service in effective.all() {
+            self = self.allow_row_service(row_label.clone(), service);
+        }
+        Ok(self)
+    }
+
+    /// 桥接预挂载 [`crate::Capabilities`] 与方法白名单：放行 `row_label` 调用 `caps`
+    /// （`inject ∪ optional_inject`）与行级 `inject` 合并后的全部声明消费服务。
+    pub fn allow_row_capabilities(
+        mut self,
+        row_label: impl Into<String>,
+        caps: &crate::Capabilities,
+        row_inject: Option<&cordis_core::Config>,
+    ) -> std::result::Result<Self, String> {
+        let effective =
+            crate::patch::merge_effective_inject(&caps.inject, caps.optional_inject(), row_inject)?;
+        let row_label = row_label.into();
+        for service in effective.all() {
+            self = self.allow_row_service(row_label.clone(), service);
+        }
+        Ok(self)
+    }
+
+    /// 桥接插件静态声明与方法白名单：按插件名放行其声明的 `inject ∪ optional_inject` 全部服务。
+    pub fn allow_plugin_declared_injects(mut self, plugin: &dyn cordis_core::Plugin) -> Self {
+        let plugin_required: Vec<String> = plugin
+            .inject()
+            .0
+            .iter()
+            .map(|(name, _)| name.to_string())
+            .collect();
+        let plugin_optional = plugin.optional_inject();
+        let effective =
+            crate::patch::merge_effective_inject(&plugin_required, &plugin_optional, None)
+                .expect("无行级 inject 时合并永不失败");
+        let name = plugin.name().to_string();
+        for service in effective.all() {
+            self = self.allow_plugin_service(name.clone(), service);
+        }
+        self
+    }
+
     /// 判定由宿主绑定的 `caller` 是否允许调用 `service.method`。
     pub fn check(
         &self,

@@ -235,6 +235,7 @@ impl PluginSource for PlanPreloadFailSource {
                 version: "1.2.0".into(),
                 provides,
                 requires: BTreeMap::new(),
+                optional_requires: BTreeMap::new(),
             }));
         }
         Ok(None)
@@ -978,7 +979,7 @@ impl ExternService for KvService {
 
     fn call(
         &self,
-        _caller_meta: Option<Config>,
+        _call_ctx: cordis_core::CallContext,
         method: String,
         _args: Config,
     ) -> BoxFuture<Result<Config>> {
@@ -996,7 +997,7 @@ impl ExternService for KvService {
 
     fn call_stream(
         &self,
-        _caller_meta: Option<Config>,
+        _call_ctx: cordis_core::CallContext,
         method: String,
         _args: Config,
         sink: StreamSink,
@@ -1721,6 +1722,7 @@ async fn explicit_dependency_plan_skips_plan_entry_and_anonymous_rows_correlate_
                     version: "1.0.0".into(),
                     provides,
                     requires: BTreeMap::new(),
+                    optional_requires: BTreeMap::new(),
                 }));
             }
             Ok(None)
@@ -1746,12 +1748,14 @@ async fn explicit_dependency_plan_skips_plan_entry_and_anonymous_rows_correlate_
             version: "1.0.0".into(),
             provides,
             requires: BTreeMap::new(),
+            optional_requires: BTreeMap::new(),
         },
         PlanEntrySpec {
             id: "consumer".into(),
             version: "1.0.0".into(),
             provides: BTreeMap::new(),
             requires,
+            optional_requires: BTreeMap::new(),
         },
     ];
     let app1 = App::new();
@@ -2680,6 +2684,7 @@ async fn strict_sidecars_preflight_honors_optional_runtime_and_independent_start
                 version: "1.0.0".into(),
                 provides: BTreeMap::new(),
                 requires: BTreeMap::new(),
+                optional_requires: BTreeMap::new(),
             }))
         }
     }

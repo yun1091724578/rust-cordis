@@ -94,6 +94,285 @@ impl std::fmt::Display for MethodUnauthorized {
 
 impl std::error::Error for MethodUnauthorized {}
 
+/// 单次 `call_iface_with` / `call_iface_stream_with` 调用的可选控制面参数。
+///
+/// 字段保持私有，后续追加 deadline / trace baggage 不破坏既有调用方。
+#[derive(Clone, Debug, Default)]
+pub struct CallOptions {
+    cancel: Option<crate::CancelToken>,
+}
+
+impl CallOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 绑定调用方显式取消令牌：
+    /// - 调前已取消 ⇒ 不执行提供者（ADR 0003 `host_cancel` + `not_executed`）；
+    /// - 调中取消 ⇒ 唤醒 T1 提供者的 [`CallContext::cancel`]，并向 T2 动态库投递 `OP_CANCEL`。
+    pub fn with_cancel(mut self, cancel: crate::CancelToken) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    pub fn cancel(&self) -> Option<&crate::CancelToken> {
+        self.cancel.as_ref()
+    }
+}
+
+/// 惰性、无锁热路径的调用取消聚合槽位。
+///
+/// 只有在提供者（或载体）实际调用 [`CallContext::cancel`] / [`CallContext::caller_cancel`] 时
+/// 才物化聚合 [`crate::CancelToken`] 并挂接父令牌；从不检查取消的热路径零分配、零锁竞争。
+///
+/// `cancel_on_drop()` 与 `caller_token()` / `full_token()` 之间采用经典 Dekker `SeqCst`
+/// 栅栏配对，保证跨线程并发 drop 与惰性初始化在 x86/ARM 弱内存序下均绝不丢取消。
+pub(crate) struct CallCancelSlot {
+    dropped: AtomicBool,
+    explicit: Option<crate::CancelToken>,
+    callee_gen: Option<crate::CancelToken>,
+    caller_token: std::sync::OnceLock<crate::CancelToken>,
+    full_token: std::sync::OnceLock<crate::CancelToken>,
+}
+
+impl CallCancelSlot {
+    pub(crate) fn new(
+        explicit: Option<crate::CancelToken>,
+        callee_gen: Option<crate::CancelToken>,
+    ) -> Self {
+        Self {
+            dropped: AtomicBool::new(false),
+            explicit,
+            callee_gen,
+            caller_token: std::sync::OnceLock::new(),
+            full_token: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn has_caller_cancel_source(&self) -> bool {
+        self.explicit.is_some()
+    }
+
+    pub(crate) fn cancel_on_drop(&self) {
+        self.dropped.store(true, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if let Some(token) = self.caller_token.get() {
+            token.cancel();
+        }
+        if let Some(token) = self.full_token.get() {
+            token.cancel();
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        if self.dropped.load(Ordering::SeqCst) {
+            return true;
+        }
+        if let Some(token) = self.full_token.get() {
+            if token.is_cancelled() {
+                return true;
+            }
+        }
+        if let Some(token) = self.caller_token.get() {
+            if token.is_cancelled() {
+                return true;
+            }
+        }
+        self.explicit
+            .as_ref()
+            .is_some_and(crate::CancelToken::is_cancelled)
+            || self
+                .callee_gen
+                .as_ref()
+                .is_some_and(crate::CancelToken::is_cancelled)
+    }
+
+    pub(crate) fn caller_token(&self) -> &crate::CancelToken {
+        let token = self.caller_token.get_or_init(|| {
+            if self.dropped.load(Ordering::SeqCst) {
+                return crate::CancelToken::already_cancelled();
+            }
+            let combined = match &self.explicit {
+                None => crate::CancelToken::new(),
+                Some(explicit) => explicit.child(),
+            };
+            if self.dropped.load(Ordering::SeqCst) {
+                combined.cancel();
+            }
+            combined
+        });
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.dropped.load(Ordering::SeqCst) {
+            token.cancel();
+        }
+        token
+    }
+
+    pub(crate) fn full_token(&self) -> &crate::CancelToken {
+        let token = self.full_token.get_or_init(|| {
+            if self.dropped.load(Ordering::SeqCst) {
+                return crate::CancelToken::already_cancelled();
+            }
+            let parents = [self.explicit.as_ref(), self.callee_gen.as_ref()];
+            let mut active = parents.into_iter().flatten();
+            let combined = match active.next() {
+                None => crate::CancelToken::new(),
+                Some(first) => crate::CancelToken::link_all(std::iter::once(first).chain(active)),
+            };
+            if self.dropped.load(Ordering::SeqCst) {
+                combined.cancel();
+            }
+            combined
+        });
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.dropped.load(Ordering::SeqCst) {
+            token.cancel();
+        }
+        token
+    }
+}
+
+/// 单次服务调用的正交控制面上下文（随 [`crate::ExternService::call`] / `call_stream` 传入）。
+///
+/// 字段保持私有，后续扩展 deadline / baggage / trace span 对所有实现零破坏。
+#[derive(Clone)]
+pub struct CallContext {
+    caller_meta: Option<Config>,
+    caller: CallerIdentity,
+    correlation_id: Option<Arc<str>>,
+    cancel_slot: Arc<CallCancelSlot>,
+}
+
+impl CallContext {
+    /// 构造脱离上下文树的独立调用控制面（用于单测或直接调用 [`crate::ExternService`]）。
+    pub fn detached(caller_meta: Option<Config>) -> Self {
+        Self {
+            caller_meta,
+            caller: CallerIdentity {
+                fiber_uid: crate::fiber::UID_ROOT,
+                plugin: "root".to_string(),
+                row_label: None,
+                is_root: true,
+            },
+            correlation_id: None,
+            cancel_slot: Arc::new(CallCancelSlot::new(None, None)),
+        }
+    }
+
+    /// 为独立构造的 [`CallContext`] 绑定显式取消令牌。
+    pub fn with_cancel(mut self, cancel: crate::CancelToken) -> Self {
+        self.cancel_slot = Arc::new(CallCancelSlot::new(Some(cancel), None));
+        self
+    }
+
+    /// 调用点上的合并元数据 `d(k) ⊕ ι(k)`（M3，右偏）；无元数据时为 `None`。
+    pub fn caller_meta(&self) -> Option<&Config> {
+        self.caller_meta.as_ref()
+    }
+
+    /// 消费上下文并零拷贝取出 `caller_meta`。
+    pub fn into_caller_meta(self) -> Option<Config> {
+        self.caller_meta
+    }
+
+    /// 宿主绑定的调用方身份（不依赖 `TraceSink` 或线程局部观测态）。
+    pub fn caller(&self) -> &CallerIdentity {
+        &self.caller
+    }
+
+    /// 当前调用的关联标识（ADR 0011）。
+    pub fn correlation_id(&self) -> Option<&str> {
+        self.correlation_id.as_deref()
+    }
+
+    /// 当前调用的关联标识引用计数句柄（零拷贝跨任务传递）。
+    pub fn correlation_id_arc(&self) -> Option<Arc<str>> {
+        self.correlation_id.clone()
+    }
+
+    /// 完整协作取消令牌（惰性物化）：任一取消源（显式 [`CallOptions::with_cancel`]、
+    /// 提供方活跃代次卸载、调用 Future/Stream 被丢弃）触发时均会立即置位并唤醒。
+    ///
+    /// 调用方卸载通过托管任务（`spawn_scoped`）或 T2 派发树清理释放 Future / 触发显式令牌传播，
+    /// 不在调用方尚未进入 teardown 闭环前抢跑；若发起调用时提供方已处于 `Unloading` 阶段
+    /// （优雅退出期清理调用），也不会误挂接已取消的代次令牌。
+    pub fn cancel(&self) -> &crate::CancelToken {
+        self.cancel_slot.full_token()
+    }
+
+    /// 仅包含调用方侧取消源（显式令牌 ∪ Future/Stream 丢弃，不含提供方卸载）的取消令牌。
+    ///
+    /// 供跨边界载体（如 T2 `PluginIface`）区分「调用方主动取消（`host_cancel`）」与
+    /// 「提供方实例卸载排水（`host_lifecycle`）」。
+    pub fn caller_cancel(&self) -> &crate::CancelToken {
+        self.cancel_slot.caller_token()
+    }
+
+    /// 是否绑定了调用方显式取消令牌（不含纯 Drop-to-Cancel）。
+    pub fn has_caller_cancel_source(&self) -> bool {
+        self.cancel_slot.has_caller_cancel_source()
+    }
+
+    /// 零分配快速判断是否已取消（不触发聚合令牌物化）。
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_slot.is_cancelled()
+    }
+}
+
+impl std::fmt::Debug for CallContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallContext")
+            .field("caller", &self.caller)
+            .field("correlation_id", &self.correlation_id)
+            .field("has_caller_meta", &self.caller_meta.is_some())
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+/// 给 `call_iface` Future 包装 Drop-to-Cancel 守卫：
+/// 正常 `Ready` 完成时置位 `completed = true`；未完成即被丢弃时在释放内层 Future **之前**
+/// 同步触发 `slot.cancel_on_drop()`，确保 T1 后台子任务与内层 `Drop` 钩子都能立刻观察到取消。
+struct CancellableCallFuture {
+    slot: Arc<CallCancelSlot>,
+    completed: bool,
+    inner: BoxFuture<Result<Config>>,
+}
+
+impl std::future::Future for CancellableCallFuture {
+    type Output = Result<Config>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        match self.inner.as_mut().poll(cx) {
+            std::task::Poll::Ready(out) => {
+                self.completed = true;
+                std::task::Poll::Ready(out)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+impl Drop for CancellableCallFuture {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.slot.cancel_on_drop();
+        }
+    }
+}
+
+fn pre_dispatch_cancel_error(service: &str, method: &str) -> crate::Error {
+    Box::new(
+        crate::ErrorPayload::new(format!("调用 {service}.{method} 在执行前已取消"))
+            .with_code("host_cancel")
+            .with_category("cancel")
+            .with_certainty("not_executed"),
+    )
+}
+
 /// 引擎便利通道（M3 通道 ②，**明确不是** Def 26 的 d(k)）。
 ///
 /// 「本插件实际拿到的配置」+「每个已声明依赖在调用点上的合并结果」，一次给全。
@@ -615,6 +894,22 @@ impl Context {
         method: &str,
         args: Config,
     ) -> BoxFuture<Result<Config>> {
+        self.call_iface_with(service, version, method, args, CallOptions::new())
+    }
+
+    /// 带控制面选项（如显式 [`crate::CancelToken`]）调用一个带方法的服务。
+    ///
+    /// 与 [`Context::call_iface`] 共用同一套授权、解析与版本/方法校验；额外提供：
+    /// - 调前已取消短路：返回结构化 `ErrorPayload(code="host_cancel", category="cancel", certainty="not_executed")`，不执行提供者；
+    /// - 协作取消传播：将显式令牌、调用方/提供方活跃代次令牌与 Future 丢弃统一注入 [`CallContext`]。
+    pub fn call_iface_with(
+        self: &Ctx,
+        service: &str,
+        version: u32,
+        method: &str,
+        args: Config,
+        opts: CallOptions,
+    ) -> BoxFuture<Result<Config>> {
         // 解析与元数据在**调用时**算；校验与真正的调用留在 future 里
         // （await 之前不产生副作用——既有语义，逐字保留）。
         //
@@ -628,10 +923,10 @@ impl Context {
             .correlation_id
             .clone()
             .or_else(crate::trace::current_correlation_id);
+        let caller = self.caller_identity();
         // 宿主方法白名单准入：最先执行，不依赖 `TraceSink`，拒绝时不暴露服务/方法存在性，
         // 也不执行提供者代码（certainty = not_executed）。
         if self.store.has_call_auth_hook() {
-            let caller = self.caller_identity();
             if let Err(err) = self.store.authorize_call(&caller, service, method) {
                 if traced {
                     self.store.record_trace(crate::trace::failed(
@@ -656,7 +951,26 @@ impl Context {
                     crate::fiber::UID_ROOT
                 }
             });
-        let (iface, caller_meta, callee_owner) = match self.iface_target_with_owner(service) {
+        // 调前显式取消短路：在解析/执行提供者前直接失败（certainty = not_executed）。
+        if opts
+            .cancel
+            .as_ref()
+            .is_some_and(crate::CancelToken::is_cancelled)
+        {
+            if traced {
+                self.store.record_trace(crate::trace::failed(
+                    format!("{service}.{method}"),
+                    caller_uid,
+                    correlation_id,
+                    service,
+                    "host_cancel",
+                    started,
+                ));
+            }
+            let err = pre_dispatch_cancel_error(service, method);
+            return Box::pin(async move { Err(err) });
+        }
+        let (iface, caller_meta, callee_fiber) = match self.iface_target_with_owner(service) {
             Ok(triple) => triple,
             Err(err) => {
                 if traced {
@@ -672,11 +986,28 @@ impl Context {
                 return Box::pin(async move { Err(err) });
             }
         };
+        // 仅挂接调前仍未取消的提供方代次令牌，避免卸载清理期内发起的优雅收尾调用被误标为已取消；
+        // 调用方卸载取消通过托管任务 / T2 派发树释放 Future（Drop-to-Cancel）或显式 `CallOptions::with_cancel` 传播，
+        // 避免在调用方尚未进入 teardown 闭环前抢跑回调。
+        let callee_gen = callee_fiber
+            .as_ref()
+            .map(|fiber| fiber.generation_cancel_token())
+            .filter(|token| !token.is_cancelled());
+        let callee_owner = callee_fiber
+            .as_ref()
+            .map(|fiber| (fiber.uid(), fiber.name().to_string()));
+        let cancel_slot = Arc::new(CallCancelSlot::new(opts.cancel, callee_gen));
+        let call_ctx = CallContext {
+            caller_meta,
+            caller,
+            correlation_id: correlation_id.clone(),
+            cancel_slot: cancel_slot.clone(),
+        };
         let (service, method) = (service.to_string(), method.to_string());
         let store = self.store.clone();
         let (trace_service, trace_method) = (service.clone(), method.clone());
         let check_correlation = correlation_id.clone();
-        let future = Box::pin(async move {
+        let inner: BoxFuture<Result<Config>> = Box::pin(async move {
             if let Err(err) = Self::check_iface_call(&iface, &trace_service, version, &trace_method)
             {
                 if traced {
@@ -692,8 +1023,23 @@ impl Context {
                 }
                 return Err(err);
             }
+            // Future 创建后、首次 poll 前已被取消：同样按 not_executed 短路。
+            if call_ctx.is_cancelled() {
+                if traced {
+                    let corr = check_correlation.or_else(crate::trace::current_correlation_id);
+                    store.record_trace(crate::trace::failed(
+                        format!("{trace_service}.{trace_method}"),
+                        caller_uid,
+                        corr,
+                        &trace_service,
+                        "host_cancel",
+                        started,
+                    ));
+                }
+                return Err(pre_dispatch_cancel_error(&trace_service, &trace_method));
+            }
             let record_native = traced && iface.trace_native_calls();
-            let result = iface.call(caller_meta, trace_method.clone(), args).await;
+            let result = iface.call(call_ctx, trace_method.clone(), args).await;
             if record_native {
                 let corr = check_correlation.or_else(crate::trace::current_correlation_id);
                 let (callee_uid, callee_plugin) =
@@ -701,11 +1047,8 @@ impl Context {
                 let outcome = match &result {
                     Ok(_) => crate::trace::Outcome::Ok,
                     Err(err) => {
-                        let code = err
-                            .downcast_ref::<crate::StreamError>()
-                            .map(crate::StreamError::code)
-                            .unwrap_or("iface_error");
-                        crate::trace::Outcome::Err(code.into())
+                        let code = crate::classify_error_code(err.as_ref(), "iface_error");
+                        crate::trace::Outcome::Err(code.into_owned().into_boxed_str())
                     }
                 };
                 store.record_trace(crate::trace::TraceRecord {
@@ -722,6 +1065,11 @@ impl Context {
                 });
             }
             result
+        });
+        let future: BoxFuture<Result<Config>> = Box::pin(CancellableCallFuture {
+            slot: cancel_slot,
+            completed: false,
+            inner,
         });
         if traced || correlation_id.is_some() {
             crate::trace::scope_caller(future, caller_uid, correlation_id)
@@ -744,14 +1092,26 @@ impl Context {
         method: &str,
         args: Config,
     ) -> Result<crate::AsyncStream> {
+        self.call_iface_stream_with(service, version, method, args, CallOptions::new())
+    }
+
+    /// 带控制面选项（如显式 [`crate::CancelToken`]）按**流**调用一个带方法的服务。
+    pub fn call_iface_stream_with(
+        self: &Ctx,
+        service: &str,
+        version: u32,
+        method: &str,
+        args: Config,
+        opts: CallOptions,
+    ) -> Result<crate::AsyncStream> {
         let traced = self.store.has_trace_sink();
         let started = std::time::Instant::now();
         let correlation_id = self
             .correlation_id
             .clone()
             .or_else(crate::trace::current_correlation_id);
+        let caller = self.caller_identity();
         if self.store.has_call_auth_hook() {
-            let caller = self.caller_identity();
             if let Err(err) = self.store.authorize_call(&caller, service, method) {
                 if traced {
                     self.store.record_trace(crate::trace::failed(
@@ -776,7 +1136,24 @@ impl Context {
                     crate::fiber::UID_ROOT
                 }
             });
-        let (iface, caller_meta, callee_owner) = match self.iface_target_with_owner(service) {
+        if opts
+            .cancel
+            .as_ref()
+            .is_some_and(crate::CancelToken::is_cancelled)
+        {
+            if traced {
+                self.store.record_trace(crate::trace::failed(
+                    format!("{service}.{method}"),
+                    caller_uid,
+                    correlation_id,
+                    service,
+                    "host_cancel",
+                    started,
+                ));
+            }
+            return Err(pre_dispatch_cancel_error(service, method));
+        }
+        let (iface, caller_meta, callee_fiber) = match self.iface_target_with_owner(service) {
             Ok(triple) => triple,
             Err(err) => {
                 if traced {
@@ -836,6 +1213,20 @@ impl Context {
                 return Err(Box::new(err));
             }
         }
+        let callee_gen = callee_fiber
+            .as_ref()
+            .map(|fiber| fiber.generation_cancel_token())
+            .filter(|token| !token.is_cancelled());
+        let callee_owner = callee_fiber
+            .as_ref()
+            .map(|fiber| (fiber.uid(), fiber.name().to_string()));
+        let cancel_slot = Arc::new(CallCancelSlot::new(opts.cancel, callee_gen));
+        let call_ctx = CallContext {
+            caller_meta,
+            caller,
+            correlation_id: correlation_id.clone(),
+            cancel_slot: cancel_slot.clone(),
+        };
         let record_native = traced && iface.trace_native_calls();
         let (callee_uid, callee_plugin) = callee_owner.unwrap_or_else(|| (0, service.to_string()));
         let trace_name = format!("{service}.{method}");
@@ -845,7 +1236,7 @@ impl Context {
             let _guard = correlation_id
                 .as_ref()
                 .map(|cid| crate::trace::enter_correlation(Some(cid.clone())));
-            iface.call_stream(caller_meta, method.to_string(), args, sink.clone())
+            iface.call_stream(call_ctx, method.to_string(), args, sink.clone())
         };
         if traced
             || correlation_id.is_some()
@@ -862,10 +1253,9 @@ impl Context {
         match future.as_mut().poll(&mut cx) {
             std::task::Poll::Ready(Ok(())) => {
                 if record_native {
-                    let outcome = if sink.is_failed() {
-                        crate::trace::Outcome::Err("stream_failed".into())
-                    } else {
-                        crate::trace::Outcome::Ok
+                    let outcome = match sink.failed_code() {
+                        Some(code) => crate::trace::Outcome::Err(code),
+                        None => crate::trace::Outcome::Ok,
                     };
                     self.store.record_trace(crate::trace::TraceRecord {
                         ts_ms: crate::trace::now_ms(),
@@ -880,15 +1270,13 @@ impl Context {
                         outcome,
                     });
                 }
+                stream.attach_call_cancel(cancel_slot);
                 Ok(stream)
             }
             // 同步失败：当场报错（流本身随 `stream` 的丢弃一起收场）。
             std::task::Poll::Ready(Err(err)) => {
                 if record_native {
-                    let code = err
-                        .downcast_ref::<crate::StreamError>()
-                        .map(crate::StreamError::code)
-                        .unwrap_or("iface_error");
+                    let code = crate::classify_error_code(err.as_ref(), "iface_error");
                     self.store.record_trace(crate::trace::TraceRecord {
                         ts_ms: crate::trace::now_ms(),
                         name: trace_name.into_boxed_str(),
@@ -899,7 +1287,7 @@ impl Context {
                         callee_plugin: callee_plugin.into_boxed_str(),
                         correlation_id,
                         elapsed: started.elapsed(),
-                        outcome: crate::trace::Outcome::Err(code.into()),
+                        outcome: crate::trace::Outcome::Err(code.into_owned().into_boxed_str()),
                     });
                 }
                 Err(err)
@@ -928,7 +1316,7 @@ impl Context {
                     sink.fail_error(err);
                     return Ok(stream);
                 };
-                let cancel = crate::CancelToken::new();
+                let cancel = cancel_slot.full_token().child();
                 let task_cancel = cancel.clone();
                 let task_sink = sink.clone();
                 struct StreamTraceContext {
@@ -1027,19 +1415,18 @@ impl Context {
                         result = future => {
                             match result {
                                 Ok(()) => {
-                                    let outcome = if task_sink.is_failed() {
-                                        crate::trace::Outcome::Err("stream_failed".into())
-                                    } else {
-                                        crate::trace::Outcome::Ok
+                                    let outcome = match task_sink.failed_code() {
+                                        Some(code) => crate::trace::Outcome::Err(code),
+                                        None => crate::trace::Outcome::Ok,
                                     };
                                     guard.record(outcome);
                                 }
                                 Err(err) => {
-                                    let code = err
-                                        .downcast_ref::<crate::StreamError>()
-                                        .map(crate::StreamError::code)
-                                        .unwrap_or("iface_error");
-                                    guard.record(crate::trace::Outcome::Err(code.into()));
+                                    let code =
+                                        crate::classify_error_code(err.as_ref(), "iface_error");
+                                    guard.record(crate::trace::Outcome::Err(
+                                        code.into_owned().into_boxed_str(),
+                                    ));
                                     task_sink.fail_error(err);
                                 }
                             }
@@ -1068,13 +1455,14 @@ impl Context {
                     sink.fail_error(stream_err);
                     return Ok(stream);
                 }
+                stream.attach_call_cancel(cancel_slot);
                 stream.attach_cancel(cancel);
                 Ok(stream)
             }
         }
     }
 
-    /// 解析一个可调用服务，并算出**调用点**的合并元数据及提供方 fiber 身份。
+    /// 解析一个可调用服务，并算出**调用点**的合并元数据及提供方 fiber。
     ///
     /// `call_iface` 与 `call_iface_stream` 共用这一条解析链，于是两者的失败面
     /// 完全一致（同一句话解释"为什么调用不了"）。
@@ -1085,7 +1473,7 @@ impl Context {
     ) -> Result<(
         Arc<dyn crate::ExternService>,
         Option<Config>,
-        Option<(u64, String)>,
+        Option<Arc<Fiber>>,
     )> {
         let (value, owner) = self.store.resolve_with_owner(self, service)?;
         let Some(iface) = value.adapter() else {

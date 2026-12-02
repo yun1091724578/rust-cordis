@@ -39,10 +39,10 @@ const ALL_PACKAGES: [&str; 5] = [
     "rust-cordis-host",
     "rust-cordis-sdk",
 ];
-/// 打包顺序：无内部依赖的底层包（core/abi/macros）在前。
-const HEAD_PACKAGES: &[&str] = &[ALL_PACKAGES[0], ALL_PACKAGES[1], ALL_PACKAGES[2]];
-/// 依赖内部包的尾部包（host/sdk），通过临时 patch 后打包。
-const TAIL_PACKAGES: &[&str] = &[ALL_PACKAGES[3], ALL_PACKAGES[4]];
+/// 打包顺序：无内部依赖的底层包（abi/macros）在前。
+const HEAD_PACKAGES: &[&str] = &[ALL_PACKAGES[1], ALL_PACKAGES[2]];
+/// 依赖内部包的尾部包（core/host/sdk），通过临时 patch 后打包。
+const TAIL_PACKAGES: &[&str] = &[ALL_PACKAGES[0], ALL_PACKAGES[3], ALL_PACKAGES[4]];
 const CORE_PACKAGE: &str = ALL_PACKAGES[0];
 const ABI_PACKAGE: &str = ALL_PACKAGES[1];
 const MACROS_PACKAGE: &str = ALL_PACKAGES[2];

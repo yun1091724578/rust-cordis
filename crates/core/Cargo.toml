@@ -12,6 +12,7 @@ description = "Cordis 内核的最小 Rust 实现：服务容器 + epoch 驱动�
 name = "cordis_core"
 
 [dependencies]
+cordis-abi-error = { workspace = true }
 tokio = { workspace = true }
 serde_json = { workspace = true }
 

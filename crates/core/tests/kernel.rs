@@ -623,8 +623,8 @@ async fn plugin_observer_can_augment_inject_before_resolution() {
     let root = app.root.clone();
     store.on_plugin(&root, move |fiber| {
         fired_slot.fetch_add(1, Ordering::SeqCst);
-        // 模拟 loader：按配置行给这个 fiber 补一条依赖。
-        fiber.add_inject("late-service");
+        // 模拟 loader：按配置行给这个 fiber 补一条依赖（挂载封板前允许）。
+        fiber.add_inject("late-service").unwrap();
     });
 
     let plugin = cordis_core::plugin_fn("augmented", Inject::default(), noop_apply());
@@ -664,7 +664,7 @@ async fn iface_version_negotiation_and_method_dispatch() {
         }
         fn call(
             &self,
-            _caller_meta: Option<Config>,
+            _call_ctx: cordis_core::CallContext,
             method: String,
             args: Config,
         ) -> cordis_core::BoxFuture<Result<Config>> {

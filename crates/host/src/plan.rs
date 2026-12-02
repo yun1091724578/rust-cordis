@@ -18,8 +18,10 @@ pub struct PlanEntry {
     pub version: Version,
     /// 服务键 → 该插件提供的版本。
     pub provides: BTreeMap<String, Version>,
-    /// 服务键 → 该插件要求的版本范围。
+    /// 服务键 → 该插件必需依赖的版本范围。
     pub requires: BTreeMap<String, VersionReq>,
+    /// 服务键 → 该插件可选依赖的版本范围（无候选不报错，有候选时必须兼容）。
+    pub optional_requires: BTreeMap<String, VersionReq>,
 }
 
 /// 配置里的依赖计划条目（**字符串形态**，直接来自 YAML/JSON）。
@@ -35,9 +37,12 @@ pub struct PlanEntrySpec {
     /// 服务键 → 该插件提供的版本（缺省为空）。
     #[serde(default)]
     pub provides: BTreeMap<String, String>,
-    /// 服务键 → 该插件要求的版本范围（缺省为空）。
+    /// 服务键 → 该插件必需依赖的版本范围（缺省为空）。
     #[serde(default)]
     pub requires: BTreeMap<String, String>,
+    /// 服务键 → 该插件可选依赖的版本范围（缺省为空；缺席不报错，存在提供者时校验兼容）。
+    #[serde(default)]
+    pub optional_requires: BTreeMap<String, String>,
 }
 
 impl PlanEntrySpec {
@@ -69,11 +74,22 @@ impl PlanEntrySpec {
             })?;
             requires.insert(key, parsed);
         }
+        let mut optional_requires = BTreeMap::new();
+        for (key, value) in self.optional_requires {
+            let parsed = VersionReq::parse(&value).map_err(|err| {
+                format!(
+                    "插件 {} 的 optionalRequires.{key} 范围 {:?} 不是合法 semver range: {err}",
+                    self.id, value
+                )
+            })?;
+            optional_requires.insert(key, parsed);
+        }
         Ok(PlanEntry {
             id: self.id,
             version,
             provides,
             requires,
+            optional_requires,
         })
     }
 }
@@ -90,10 +106,11 @@ pub struct Provider {
     pub version: Version,
 }
 
-/// 解析所有插件的 provides / requires。
+/// 解析所有插件的 provides / requires / optional_requires。
 ///
 /// - 同一服务键同一版本被两个插件提供 ⇒ 歧义；
-/// - 没有候选满足 range ⇒ 缺失；
+/// - `requires` 没有候选满足 range ⇒ 缺失；
+/// - `optional_requires` 没有候选 ⇒ 允许缺席；一旦存在候选提供者，则必须满足 range；
 /// - 多个候选满足时选最高版本；同版本多提供者仍是歧义；
 /// - 插件 id + version 重复 ⇒ 错误。
 pub fn resolve(entries: &[PlanEntry]) -> Result<ResolvedPlan, Vec<String>> {
@@ -126,31 +143,39 @@ pub fn resolve(entries: &[PlanEntry]) -> Result<ResolvedPlan, Vec<String>> {
         }
     }
 
-    let mut reqs_by_key: BTreeMap<&str, Vec<(&PlanEntry, &VersionReq)>> = BTreeMap::new();
+    let mut reqs_by_key: BTreeMap<&str, Vec<(&PlanEntry, &VersionReq, bool)>> = BTreeMap::new();
     for entry in entries {
         for (key, req) in &entry.requires {
             reqs_by_key
                 .entry(key.as_str())
                 .or_default()
-                .push((entry, req));
+                .push((entry, req, true));
+        }
+        for (key, req) in &entry.optional_requires {
+            reqs_by_key
+                .entry(key.as_str())
+                .or_default()
+                .push((entry, req, false));
         }
     }
 
     let mut resolved = ResolvedPlan::default();
     for (key, reqs) in reqs_by_key {
         let Some(candidates) = by_key.get(key) else {
-            for (entry, req) in reqs {
-                errors.push(format!(
-                    "插件 {} {} 需要 {key} {}，但没有提供者",
-                    entry.id, entry.version, req
-                ));
+            for (entry, req, is_required) in reqs {
+                if is_required {
+                    errors.push(format!(
+                        "插件 {} {} 需要 {key} {}，但没有提供者",
+                        entry.id, entry.version, req
+                    ));
+                }
             }
             continue;
         };
-        if let Some(provider) = candidates
-            .iter()
-            .find(|provider| reqs.iter().all(|(_, req)| req.matches(&provider.version)))
-        {
+        if let Some(provider) = candidates.iter().find(|provider| {
+            reqs.iter()
+                .all(|(_, req, _)| req.matches(&provider.version))
+        }) {
             resolved.providers.insert(
                 key.to_string(),
                 Provider {
@@ -167,13 +192,18 @@ pub fn resolve(entries: &[PlanEntry]) -> Result<ResolvedPlan, Vec<String>> {
             .collect::<Vec<_>>()
             .join(", ");
         let mut first_match: Option<&Provider> = None;
-        for (entry, req) in reqs {
+        for (entry, req, is_required) in reqs {
             let Some(provider) = candidates
                 .iter()
                 .find(|provider| req.matches(&provider.version))
             else {
+                let kind = if is_required {
+                    "需要"
+                } else {
+                    "可选需要"
+                };
                 errors.push(format!(
-                    "插件 {} {} 需要 {key} {}，可用版本为 [{}]",
+                    "插件 {} {} {kind} {key} {}，可用版本为 [{}]",
                     entry.id, entry.version, req, available
                 ));
                 continue;
@@ -208,6 +238,16 @@ mod tests {
         provides: &[(&str, &str)],
         requires: &[(&str, &str)],
     ) -> PlanEntry {
+        entry_with_optional(id, version, provides, requires, &[])
+    }
+
+    fn entry_with_optional(
+        id: &str,
+        version: &str,
+        provides: &[(&str, &str)],
+        requires: &[(&str, &str)],
+        optional_requires: &[(&str, &str)],
+    ) -> PlanEntry {
         PlanEntry {
             id: id.to_string(),
             version: Version::parse(version).unwrap(),
@@ -216,6 +256,10 @@ mod tests {
                 .map(|(key, version)| (key.to_string(), Version::parse(version).unwrap()))
                 .collect(),
             requires: requires
+                .iter()
+                .map(|(key, req)| (key.to_string(), VersionReq::parse(req).unwrap()))
+                .collect(),
+            optional_requires: optional_requires
                 .iter()
                 .map(|(key, req)| (key.to_string(), VersionReq::parse(req).unwrap()))
                 .collect(),
@@ -317,7 +361,7 @@ mod tests {
             id: "bad-provides".into(),
             version: "1.0.0".into(),
             provides: BTreeMap::from([("svc".into(), "not-a-version".into())]),
-            requires: BTreeMap::new(),
+            ..PlanEntrySpec::default()
         };
         let error = bad_provides.into_entry().unwrap_err();
         assert!(
@@ -328,13 +372,60 @@ mod tests {
         let bad_requires = PlanEntrySpec {
             id: "bad-requires".into(),
             version: "1.0.0".into(),
-            provides: BTreeMap::new(),
             requires: BTreeMap::from([("svc".into(), "not a range".into())]),
+            ..PlanEntrySpec::default()
         };
         let error = bad_requires.into_entry().unwrap_err();
         assert!(
             error.contains("bad-requires") && error.contains("requires.svc"),
             "错误必须指出插件与字段：{error}"
+        );
+
+        let bad_optional = PlanEntrySpec {
+            id: "bad-opt".into(),
+            version: "1.0.0".into(),
+            optional_requires: BTreeMap::from([("tools".into(), "not a range".into())]),
+            ..PlanEntrySpec::default()
+        };
+        let error = bad_optional.into_entry().unwrap_err();
+        assert!(
+            error.contains("bad-opt") && error.contains("optionalRequires.tools"),
+            "错误必须指出插件与字段：{error}"
+        );
+    }
+
+    #[test]
+    fn optional_requires_allows_missing_but_validates_present_provider() {
+        // 无提供者 ⇒ 允许缺席，不报错
+        let entries = vec![entry_with_optional(
+            "engine",
+            "1.0.0",
+            &[],
+            &[],
+            &[("tools", "^1.0")],
+        )];
+        let plan = resolve(&entries).expect("可选依赖缺席时必须通过求解");
+        assert!(!plan.providers.contains_key("tools"));
+
+        // 有兼容提供者 ⇒ 选中并登记
+        let entries = vec![
+            entry("tools-impl", "1.2.0", &[("tools", "1.2.0")], &[]),
+            entry_with_optional("engine", "1.0.0", &[], &[], &[("tools", "^1.0")]),
+        ];
+        let plan = resolve(&entries).expect("兼容的可选提供者必须通过求解");
+        assert_eq!(plan.providers["tools"].plugin, "tools-impl");
+
+        // 有不兼容提供者 ⇒ 必须报错
+        let entries = vec![
+            entry("tools-v2", "2.0.0", &[("tools", "2.0.0")], &[]),
+            entry_with_optional("engine", "1.0.0", &[], &[], &[("tools", "^1.0")]),
+        ];
+        let errors = resolve(&entries).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|err| err.contains("可选需要") && err.contains("tools")),
+            "存在不兼容提供者时必须拒绝：{errors:?}"
         );
     }
 

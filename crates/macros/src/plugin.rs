@@ -39,6 +39,7 @@ pub fn plugin(args: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     let mut version: Option<String> = None;
     let mut key: Option<String> = None;
     let mut inject: Vec<TokenStream> = Vec::new();
+    let mut optional_inject: Vec<TokenStream> = Vec::new();
     let mut provision: Vec<TokenStream> = Vec::new();
     let mut volatile: Vec<TokenStream> = Vec::new();
     let mut schema: Option<String> = None;
@@ -61,6 +62,9 @@ pub fn plugin(args: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 schema = Some(text);
             }
             Meta::List(list) if list.path.is_ident("inject") => inject = attr::list_entries(list)?,
+            Meta::List(list) if list.path.is_ident("optional_inject") => {
+                optional_inject = attr::list_entries(list)?
+            }
             Meta::List(list) if list.path.is_ident("provision") => {
                 provision = attr::list_entries(list)?
             }
@@ -74,7 +78,7 @@ pub fn plugin(args: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 return Err(syn::Error::new_spanned(
                     other,
                     "只认 `name = \"…\"` / `version = \"…\"` / `key = \"…\"` / `schema = \"…\"` / \
-                     `inject(…)` / `provision(…)` / `volatile(…)` / `config(Type)`",
+                     `inject(…)` / `optional_inject(…)` / `provision(…)` / `volatile(…)` / `config(Type)`",
                 ))
             }
         }
@@ -152,6 +156,10 @@ pub fn plugin(args: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
 
             fn inject(&self) -> ::cordis::core::Inject {
                 ::cordis::core::Inject::of(&[#(#inject),*])
+            }
+
+            fn optional_inject(&self) -> ::std::vec::Vec<::std::string::String> {
+                ::std::vec![#(#optional_inject.to_string()),*]
             }
 
             fn provision(&self) -> ::std::vec::Vec<::std::string::String> {

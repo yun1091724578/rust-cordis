@@ -167,29 +167,10 @@ impl std::fmt::Display for CallFailure {
 impl std::error::Error for CallFailure {}
 
 pub(crate) fn payload_of(err: &(dyn std::error::Error + 'static)) -> ErrorPayload {
-    if let Some(payload) = err.downcast_ref::<ErrorPayload>() {
-        return payload.clone();
+    if let Some(failure) = err.downcast_ref::<CallFailure>() {
+        return failure.payload.clone();
     }
-    if let Some(unauth) = err.downcast_ref::<cordis_core::MethodUnauthorized>() {
-        return ErrorPayload::new(unauth.to_string())
-            .with_code("host_unauthorized")
-            .with_category("authorization")
-            .with_certainty("not_executed");
-    }
-    if let Some(stream_err) = err.downcast_ref::<cordis_core::StreamError>() {
-        let certainty = match stream_err.kind {
-            cordis_core::StreamErrorKind::LifecycleUnavailable => "not_executed",
-            _ => "unknown",
-        };
-        return ErrorPayload::new(stream_err.message.clone())
-            .with_code(stream_err.code())
-            .with_category(stream_err.category())
-            .with_certainty(certainty)
-            .with_retry("unknown");
-    }
-    err.downcast_ref::<CallFailure>()
-        .map(|failure| failure.payload.clone())
-        .unwrap_or_else(|| ErrorPayload::new(err.to_string()))
+    cordis_core::to_error_payload(err)
 }
 
 /// 异步回调 `args[0]`：旧的 `error` 字符串始终保留；能力位为 1 时追加结构化兄弟字段。
@@ -339,13 +320,16 @@ pub(crate) unsafe fn invoke_raw(
 
 /// 只读/幂等 op 的原始调用：允许 `STATUS_TOO_SMALL` 扩容重试。
 ///
-/// **只给 `OP_VOLATILE_PATHS` 用**：它的输出是插件自述的元数据，不是业务载荷。
+/// **只给插件自述元数据 op（`OP_VOLATILE_PATHS` / `OP_CAPABILITIES`）用**：
+/// 它们的输出是插件自述的静态声明，不是业务载荷。
 /// 将来若要给别的只读 op 也开这条路，先确认它同样不受"业务值可以任意大"的约束。
 unsafe fn invoke_raw_read(call: CallFn, handle: u64, op: u32, payload: &str) -> (i32, String) {
-    debug_assert_eq!(
-        op,
-        cordis_abi::OP_VOLATILE_PATHS,
-        "只读扩容重试只服务于插件自述元数据；业务只读 op 不得静默继承这条路径"
+    debug_assert!(
+        matches!(
+            op,
+            cordis_abi::OP_VOLATILE_PATHS | cordis_abi::OP_CAPABILITIES
+        ),
+        "只读扩容重试只服务于插件自述元数据（OP_VOLATILE_PATHS / OP_CAPABILITIES）；业务只读 op ({op}) 不得静默继承这条路径"
     );
     invoke_raw_with(call, handle, op, payload, true)
 }
@@ -548,7 +532,7 @@ pub(crate) unsafe fn call_op(
     call_op_with(call, handle, op, payload, false, error_format)
 }
 
-/// 只读 op（`OP_VOLATILE_PATHS`）专用：允许 TOO_SMALL 重试。
+/// 只读元数据 op（`OP_VOLATILE_PATHS` / `OP_CAPABILITIES`）专用：允许 TOO_SMALL 重试。
 ///
 /// op 由 [`invoke_raw_read`] 断言；这里再钉一次，是为了让"业务只读 op 静默继承
 /// 1 MiB 上限"这件事在调用点就现形，而不是等某条大响应被判成协议错误。
@@ -559,10 +543,12 @@ pub(crate) unsafe fn call_op_read(
     payload: &str,
     error_format: u32,
 ) -> std::result::Result<CallOutcome, String> {
-    debug_assert_eq!(
-        op,
-        cordis_abi::OP_VOLATILE_PATHS,
-        "只读扩容重试只服务于插件自述元数据；业务只读 op 不得静默继承这条路径"
+    debug_assert!(
+        matches!(
+            op,
+            cordis_abi::OP_VOLATILE_PATHS | cordis_abi::OP_CAPABILITIES
+        ),
+        "只读扩容重试只服务于插件自述元数据（OP_VOLATILE_PATHS / OP_CAPABILITIES）；业务只读 op ({op}) 不得静默继承这条路径"
     );
     call_op_with(call, handle, op, payload, true, error_format)
 }

@@ -181,6 +181,8 @@ struct Life {
     fault: Option<StreamFault>,
     /// 排空全部已缓冲块（及 `trailing`）后再交付的终态错误（由 `fail_after_drain` 写入）。
     trailing_fault: Option<StreamFault>,
+    /// 首次失败/放弃时固化的机器可读错误码（独立于会被消费者 `.take()` 消费的 `fault.error`）。
+    fault_code: Option<Box<str>>,
     /// 窗口已满时随 `close_with` 附带的最后一件值（流同时进入 `Closed`，不再接受新块）。
     trailing: Option<Value>,
     /// 等待中的 credit 回调 id（"满了 ⇒ 记下它 ⇒ 每取走一块唤醒一个"）。
@@ -189,13 +191,19 @@ struct Life {
 
 impl StreamState {
     /// 收尾（恰好一次）。返回 `true` = 这次调用是首次收尾。
-    fn finish(&self, outcome: StreamOutcome, fault: Option<StreamFault>) -> bool {
+    fn finish(
+        &self,
+        outcome: StreamOutcome,
+        fault: Option<StreamFault>,
+        fault_code: Option<Box<str>>,
+    ) -> bool {
         let waiting = {
             let mut life = self.life.lock().unwrap();
             if life.outcome.is_some() {
                 return false;
             }
             life.outcome = Some(outcome.clone());
+            life.fault_code = fault_code;
             if fault.is_some() {
                 life.fault = fault;
                 life.trailing_fault = None;
@@ -214,13 +222,19 @@ impl StreamState {
 
     /// 排空式失败收尾（恰好一次）：保留已入队缓冲供消费者顺序读完，随后交付 `trailing_fault`；
     /// 对 observer 立即报告 `StreamOutcome::Failed` 并拒绝后续推送。
-    fn finish_after_drain(&self, outcome: StreamOutcome, trailing_fault: StreamFault) -> bool {
+    fn finish_after_drain(
+        &self,
+        outcome: StreamOutcome,
+        trailing_fault: StreamFault,
+        fault_code: Option<Box<str>>,
+    ) -> bool {
         let waiting = {
             let mut life = self.life.lock().unwrap();
             if life.outcome.is_some() {
                 return false;
             }
             life.outcome = Some(outcome.clone());
+            life.fault_code = fault_code;
             life.trailing_fault = Some(trailing_fault);
             life.waiting.drain(..).collect::<Vec<_>>()
         };
@@ -235,11 +249,15 @@ impl StreamState {
         self.life.lock().unwrap().outcome.is_some()
     }
 
-    fn is_failed(&self) -> bool {
-        matches!(
-            self.life.lock().unwrap().outcome,
-            Some(StreamOutcome::Failed(_))
-        )
+    fn failed_code(&self) -> Option<Box<str>> {
+        let life = self.life.lock().unwrap();
+        match life.outcome {
+            Some(StreamOutcome::Failed(_)) | Some(StreamOutcome::Abandoned) => life
+                .fault_code
+                .clone()
+                .or_else(|| Some("stream_failed".into())),
+            _ => None,
+        }
     }
 
     fn take_fault(&self) -> Option<crate::Error> {
@@ -278,6 +296,7 @@ impl StreamSink {
                 outcome: None,
                 fault: None,
                 trailing_fault: None,
+                fault_code: None,
                 trailing: None,
                 waiting: VecDeque::new(),
             }),
@@ -295,6 +314,7 @@ impl StreamSink {
                 rx,
                 state,
                 cancel: None,
+                call_cancel: None,
             },
         )
     }
@@ -413,7 +433,7 @@ impl StreamSink {
 
     /// 正常收尾：消费者读完缓冲之后拿到 `Ok(None)`。
     pub fn close(&self) -> PushOutcome {
-        if self.state.finish(StreamOutcome::Closed, None) {
+        if self.state.finish(StreamOutcome::Closed, None, None) {
             PushOutcome::Sent
         } else {
             PushOutcome::Gone
@@ -458,6 +478,7 @@ impl StreamSink {
         if self.state.finish(
             StreamOutcome::Failed(reason.clone()),
             Some(StreamFault::from_message(reason)),
+            Some("stream_failed".into()),
         ) {
             PushOutcome::Sent
         } else {
@@ -467,7 +488,7 @@ impl StreamSink {
 
     /// 失败收尾（保留具体错误类型）：消费者**立刻**在 [`AsyncStream::next`] 收到这条
     /// 错误（缓冲丢弃），并可直接通过 `err.downcast_ref::<T>()` 取回原始错误对象
-    /// （例如跨 ABI 的 `cordis_abi::ErrorPayload`）。
+    /// （例如跨 ABI 的 `ErrorPayload`）。
     ///
     /// 注意：请传入具体错误值 `E`（如 `ErrorPayload`）或已擦除的 [`crate::Error`]，
     /// 避免传入具体类型的 `Box<E>`——否则 `Into<Error>` 会双重装箱为 `Box<Box<E>>`，
@@ -478,9 +499,13 @@ impl StreamSink {
     pub fn fail_error(&self, err: impl Into<crate::Error>) -> PushOutcome {
         let err = err.into();
         let message = err.to_string();
+        let code = crate::classify_error_code(err.as_ref(), "stream_failed")
+            .into_owned()
+            .into_boxed_str();
         if self.state.finish(
             StreamOutcome::Failed(message),
             Some(StreamFault::from_error(err)),
+            Some(code),
         ) {
             PushOutcome::Sent
         } else {
@@ -496,18 +521,22 @@ impl StreamSink {
     pub fn fail_after_drain(&self, err: impl Into<crate::Error>) -> PushOutcome {
         let err = err.into();
         let message = err.to_string();
-        if self
-            .state
-            .finish_after_drain(StreamOutcome::Failed(message), StreamFault::from_error(err))
-        {
+        let code = crate::classify_error_code(err.as_ref(), "stream_failed")
+            .into_owned()
+            .into_boxed_str();
+        if self.state.finish_after_drain(
+            StreamOutcome::Failed(message),
+            StreamFault::from_error(err),
+            Some(code),
+        ) {
             PushOutcome::Sent
         } else {
             PushOutcome::Gone
         }
     }
 
-    pub(crate) fn is_failed(&self) -> bool {
-        self.state.is_failed()
+    pub(crate) fn failed_code(&self) -> Option<Box<str>> {
+        self.state.failed_code()
     }
 }
 
@@ -521,11 +550,18 @@ pub struct AsyncStream {
     /// 更不该把整棵上下文树吊住。`Drop` 里只发取消（同步、无 await）；
     /// 真正等待任务结束由 fiber 卸载路径负责。
     cancel: Option<CancelToken>,
+    /// 关联的 `CallContext` 取消槽位：丢弃流时同步触发 `cancel_on_drop()`，
+    /// 唤醒正在观察 `call_ctx.cancel()` 的 T1/T2 提供者。
+    call_cancel: Option<Arc<crate::context::CallCancelSlot>>,
 }
 
 impl AsyncStream {
     pub(crate) fn attach_cancel(&mut self, cancel: CancelToken) {
         self.cancel = Some(cancel);
+    }
+
+    pub(crate) fn attach_call_cancel(&mut self, slot: Arc<crate::context::CallCancelSlot>) {
+        self.call_cancel = Some(slot);
     }
 
     /// 取下一块。
@@ -634,15 +670,18 @@ impl Drop for AsyncStream {
         // 先登记"消费者离场"：这样即使取消立刻唤醒提供者并让它调用 `fail`，
         // observer 看到的仍是 Abandoned（丢弃流）而不是一次伪失败。
         self.state.gone.store(true, Ordering::SeqCst);
+        let err = StreamError::new(StreamErrorKind::Cancelled, "消费者已经不再读这条流");
+        let code = err.code().into();
         self.state.finish(
             StreamOutcome::Abandoned,
-            Some(StreamFault::from_error(Box::new(StreamError::new(
-                StreamErrorKind::Cancelled,
-                "消费者已经不再读这条流",
-            )))),
+            Some(StreamFault::from_error(Box::new(err))),
+            Some(code),
         );
-        // 再取消提供者任务：它可能正卡在一次与流无关的 await 上，单靠
-        // `gone` 标记永远不会醒来。取消是同步的；等待在 fiber 卸载路径。
+        // 再取消提供者任务与 CallContext 槽位：它可能正卡在一次与流无关的 await 上，
+        // 单靠 `gone` 标记永远不会醒来。取消是同步的；等待在 fiber 卸载路径。
+        if let Some(slot) = self.call_cancel.take() {
+            slot.cancel_on_drop();
+        }
         if let Some(cancel) = self.cancel.take() {
             cancel.cancel();
         }

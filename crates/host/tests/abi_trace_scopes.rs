@@ -131,7 +131,7 @@ impl ExternService for NativeForward {
 
     fn call(
         &self,
-        _caller_meta: Option<Config>,
+        _call_ctx: cordis_core::CallContext,
         _method: String,
         _args: Config,
     ) -> BoxFuture<Result<Config>> {

@@ -45,9 +45,9 @@ use crate::{
     CtxEmitFn, CtxFulfillFn, CtxGetFn, CtxInterceptFn, CtxIsolateFn, CtxNextFn, CtxOnFn,
     CtxProvideFn, CtxProvideIfaceFn, CtxRequireFn, CtxSetFn, CtxStreamCloseFn, CtxStreamFailFn,
     CtxStreamPushFn, CtxUseFn, HostApi, LogFn, Out, PluginDesc, ENTRY_SYMBOL, KIND_DISPATCH,
-    KIND_IFACE, OP_APPLY, OP_CALLBACK, OP_CLEANUP, OP_DISPOSE, OP_PING, OP_VOLATILE_APPLY,
-    OP_VOLATILE_PATHS, STATUS_ERR, STATUS_OK, STATUS_PENDING, STATUS_STREAM_GONE, STATUS_TOO_SMALL,
-    STATUS_UNSUPPORTED,
+    KIND_IFACE, OP_APPLY, OP_CALLBACK, OP_CANCEL, OP_CAPABILITIES, OP_CLEANUP, OP_DISPOSE, OP_PING,
+    OP_VOLATILE_APPLY, OP_VOLATILE_PATHS, STATUS_ERR, STATUS_OK, STATUS_PENDING,
+    STATUS_STREAM_GONE, STATUS_TOO_SMALL, STATUS_UNSUPPORTED,
 };
 use serde_json::Value;
 use std::cell::RefCell;
@@ -506,10 +506,33 @@ impl Ctx {
             .fulfill_fn()
             .ok_or("宿主不支持 ctx_fulfill：请升级宿主")?;
         let payload = value.to_string();
-        self.invoke(|out| unsafe {
-            api(self.handle, dispatch_id, Blob::new(payload.as_bytes()), out)
-        })
-        .map(|_| ())
+        let res = self
+            .invoke(|out| unsafe {
+                api(self.handle, dispatch_id, Blob::new(payload.as_bytes()), out)
+            })
+            .map(|_| ());
+        if res.is_ok() {
+            registry().forget_cancel(self.owner, dispatch_id);
+        }
+        res
+    }
+
+    /// 为一次在飞的入站派发（[`Ctx::provide_iface_async`] / [`Ctx::on_async`] 的 `dispatch_id`）
+    /// 注册协作取消回调（对应宿主 `OP_CANCEL`）。
+    ///
+    /// - 建议在返回 [`AsyncReply::Pending`] **之前**登记；
+    /// - 回调为一次性：调用方取消 / 丢弃 Future 或 Stream / 超时 / `ctx.abort` 时触发恰好一次；
+    /// - 正常通过 [`Ctx::fulfill`] / [`Ctx::stream_close`] / [`Ctx::stream_fail`] /
+    ///   [`Ctx::stream_fail_payload`] 收尾或实例收到 `OP_DISPOSE` 时自动清理，不泄漏闭包。
+    pub fn on_cancel<F>(&self, dispatch_id: u64, on_cancel: F) -> PluginResult
+    where
+        F: FnOnce(crate::ErrorPayload) + Send + 'static,
+    {
+        if dispatch_id == 0 {
+            return Err("on_cancel 需要非零的 dispatch_id".to_string());
+        }
+        registry().register_cancel(self.owner, dispatch_id, Box::new(on_cancel));
+        Ok(())
     }
 
     /// 往**这次派发对应的流**里推一块（#20，ADR 0001 §5）。
@@ -587,11 +610,16 @@ impl Ctx {
         let api = self
             .stream_close_fn()
             .ok_or("宿主不支持 ctx_stream_close：请升级宿主")?;
-        match self.invoke_statused_safe(|out| unsafe { api(self.handle, dispatch_id, out) }) {
-            Ok((STATUS_OK, _)) | Ok((STATUS_STREAM_GONE, _)) => Ok(()),
-            Ok((other, _)) => Err(format!("ctx_stream_close 返回了意料之外的状态码 {other}")),
-            Err(message) => Err(message),
+        let res =
+            match self.invoke_statused_safe(|out| unsafe { api(self.handle, dispatch_id, out) }) {
+                Ok((STATUS_OK, _)) | Ok((STATUS_STREAM_GONE, _)) => Ok(()),
+                Ok((other, _)) => Err(format!("ctx_stream_close 返回了意料之外的状态码 {other}")),
+                Err(message) => Err(message),
+            };
+        if res.is_ok() {
+            registry().forget_cancel(self.owner, dispatch_id);
         }
+        res
     }
 
     /// 失败收尾这条流（#22）：消费者**立刻**读到 `reason`（缓冲丢弃）。
@@ -601,13 +629,17 @@ impl Ctx {
         let api = self
             .stream_fail_fn()
             .ok_or("宿主不支持 ctx_stream_fail：请升级宿主")?;
-        match self.invoke_statused_safe(|out| unsafe {
+        let res = match self.invoke_statused_safe(|out| unsafe {
             api(self.handle, dispatch_id, Blob::new(reason.as_bytes()), out)
         }) {
             Ok((STATUS_OK, _)) | Ok((STATUS_STREAM_GONE, _)) => Ok(()),
             Ok((other, _)) => Err(format!("ctx_stream_fail 返回了意料之外的状态码 {other}")),
             Err(message) => Err(message),
+        };
+        if res.is_ok() {
+            registry().forget_cancel(self.owner, dispatch_id);
         }
+        res
     }
 
     /// 失败收尾这条流（#23，结构化错误载荷）：消费者**立刻**收到错误（缓冲丢弃）。
@@ -623,7 +655,7 @@ impl Ctx {
     ) -> PluginResult {
         if let Some(api) = self.stream_fail_payload_fn() {
             let wire = payload.to_json();
-            match self.invoke_statused_safe(|out| unsafe {
+            let res = match self.invoke_statused_safe(|out| unsafe {
                 api(self.handle, dispatch_id, Blob::new(wire.as_bytes()), out)
             }) {
                 Ok((STATUS_OK, _)) | Ok((STATUS_STREAM_GONE, _)) => Ok(()),
@@ -631,7 +663,11 @@ impl Ctx {
                     "ctx_stream_fail_payload 返回了意料之外的状态码 {other}"
                 )),
                 Err(message) => Err(message),
+            };
+            if res.is_ok() {
+                registry().forget_cancel(self.owner, dispatch_id);
             }
+            res
         } else {
             self.stream_fail(dispatch_id, &payload.error)
         }
@@ -871,7 +907,8 @@ impl Ctx {
         F: FnOnce(Result<Json, String>) + Send + 'static,
     {
         let cb = registry().register_text_continuation_for(self.owner, Box::new(on_done));
-        self.call_iface_with_cb(service, version, method, args, cb)
+        self.call_iface_with_cb(service, version, method, args, cb, false)
+            .map(|_| ())
     }
 
     /// [`Ctx::call_iface`] 的详细版本：`on_done` 收到完整 `ErrorPayload`，旧字符串
@@ -890,7 +927,48 @@ impl Ctx {
         F: FnOnce(Result<Json, crate::ErrorPayload>) + Send + 'static,
     {
         let cb = registry().register_detailed_continuation_for(self.owner, Box::new(on_done));
-        self.call_iface_with_cb(service, version, method, args, cb)
+        self.call_iface_with_cb(service, version, method, args, cb, false)
+            .map(|_| ())
+    }
+
+    /// 可主动取消的 [`Ctx::call_iface`]：返回本次调用的 `dispatch_id`，配合 [`Ctx::abort`]
+    /// 撤销在飞调用并向下游提供者传播取消（T1 `CallContext::cancel` / T2 `OP_CANCEL`）。
+    pub fn call_iface_abortable<F>(
+        &self,
+        service: &str,
+        version: u32,
+        method: &str,
+        args: Json,
+        on_done: F,
+    ) -> Result<u64, String>
+    where
+        F: FnOnce(Result<Json, String>) + Send + 'static,
+    {
+        let cb = registry().register_text_continuation_for(self.owner, Box::new(on_done));
+        self.call_iface_with_cb(service, version, method, args, cb, true)?
+            .ok_or_else(|| {
+                "宿主没有返回 dispatch_id（它可能是更老版本的宿主）：`ctx.abort` 不可用".to_string()
+            })
+    }
+
+    /// 可主动取消的 [`Ctx::call_iface_detailed`]：返回 `dispatch_id` 且回调接收结构化 [`crate::ErrorPayload`]。
+    #[allow(clippy::result_large_err)]
+    pub fn call_iface_detailed_abortable<F>(
+        &self,
+        service: &str,
+        version: u32,
+        method: &str,
+        args: Json,
+        on_done: F,
+    ) -> Result<u64, String>
+    where
+        F: FnOnce(Result<Json, crate::ErrorPayload>) + Send + 'static,
+    {
+        let cb = registry().register_detailed_continuation_for(self.owner, Box::new(on_done));
+        self.call_iface_with_cb(service, version, method, args, cb, true)?
+            .ok_or_else(|| {
+                "宿主没有返回 dispatch_id（它可能是更老版本的宿主）：`ctx.abort` 不可用".to_string()
+            })
     }
 
     fn call_iface_with_cb(
@@ -900,7 +978,8 @@ impl Ctx {
         method: &str,
         args: Json,
         cb: u64,
-    ) -> PluginResult {
+        require_id: bool,
+    ) -> Result<Option<u64>, String> {
         let Some(api) = self.call_iface_fn() else {
             registry().forget(cb);
             return Err("宿主不支持 ctx_call_iface".into());
@@ -924,8 +1003,19 @@ impl Ctx {
                 return Err(err);
             }
         };
+        let parsed = serde_json::from_slice::<Json>(&response).ok();
         settle_inline(cb, &response);
-        Ok(())
+        let id = parsed
+            .as_ref()
+            .and_then(|value| value.get("dispatch_id"))
+            .and_then(Json::as_u64);
+        if require_id && id.is_none() {
+            return Err(
+                "宿主没有返回 dispatch_id（它可能是更老版本的宿主）：`ctx.abort` 不可用"
+                    .to_string(),
+            );
+        }
+        Ok(id)
     }
 
     /// 派发一个有返回值的事件（`mode` 取 `"bail"` / `"serial"` / `"parallel"`）。
@@ -1365,6 +1455,8 @@ struct Registry {
     async_ifaces: Mutex<HashMap<u64, Arc<HashMap<String, AsyncIfaceFn>>>>,
     continuations: Mutex<HashMap<u64, Continuation>>,
     cleanups: Mutex<HashMap<u64, Cleanup>>,
+    /// `(owner_handle, dispatch_id)` → 一次性协作取消回调（`OP_CANCEL`）。
+    cancel_handlers: Mutex<HashMap<(u64, u64), CancelHandler>>,
     /// 回调 id → 注册它的实例句柄。`OP_DISPOSE` 只清这个实例的登记，
     /// 同一个 cdylib 挂多个实例时不会互相拆台。
     owners: Mutex<HashMap<u64, u64>>,
@@ -1382,6 +1474,7 @@ enum Dispatched {
 
 type TextContinuation = Box<dyn FnOnce(Result<Json, String>) + Send>;
 type DetailedContinuation = Box<dyn FnOnce(Result<Json, crate::ErrorPayload>) + Send>;
+type CancelHandler = Box<dyn FnOnce(crate::ErrorPayload) + Send>;
 
 /// 续延的两种读取面：旧字符串面保持原签名，详细面接收完整 [`crate::ErrorPayload`]。
 /// 两种都只在宿主交付时消费一次；旧面只取 `.error`，不改变调用结果。
@@ -1449,12 +1542,58 @@ impl Registry {
         id
     }
 
+    fn register_cancel(&self, owner: u64, dispatch_id: u64, handler: CancelHandler) {
+        let prev = self
+            .cancel_handlers
+            .lock()
+            .unwrap()
+            .insert((owner, dispatch_id), handler);
+        drop(prev);
+    }
+
+    fn forget_cancel(&self, owner: u64, dispatch_id: u64) {
+        let removed = self
+            .cancel_handlers
+            .lock()
+            .unwrap()
+            .remove(&(owner, dispatch_id));
+        drop(removed);
+    }
+
+    fn fire_cancel(&self, owner: u64, dispatch_id: u64, payload: crate::ErrorPayload) {
+        let handler = self
+            .cancel_handlers
+            .lock()
+            .unwrap()
+            .remove(&(owner, dispatch_id));
+        if let Some(handler) = handler {
+            let _owner = VolatileOwner::enter(Some(owner));
+            handler(payload);
+        }
+    }
+
+    fn clear_cancels_for_owner(&self, owner: u64) {
+        let handlers: Vec<CancelHandler> = {
+            let mut map = self.cancel_handlers.lock().unwrap();
+            let keys: Vec<(u64, u64)> = map
+                .keys()
+                .copied()
+                .filter(|(registered, _)| *registered == owner)
+                .collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        };
+        for handler in handlers {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(handler)));
+        }
+    }
+
     /// 清掉某个实例注册的全部回调（`OP_DISPOSE` 的收尾）。
     ///
     /// 逐条在 `catch_unwind` 内释放用户闭包，避免单个闭包的 `Drop` panic 中止剩余回调
     /// 与 `forget_volatile` 清理。
     fn dispose_owner(&self, owner: u64) {
         self.failed_apply_owners.lock().unwrap().remove(&owner);
+        self.clear_cancels_for_owner(owner);
         let ids: Vec<u64> = self
             .owners
             .lock()
@@ -1475,6 +1614,7 @@ impl Registry {
     /// 返回 `true` 表示该实例没有待运行的 cleanup，调用方可立即回收 volatile 副本；
     /// 返回 `false` 表示仍有待运行 cleanup，由最后一条 `run_cleanup` 结束后回收 volatile。
     fn dispose_owner_on_apply_failure(&self, owner: u64) -> bool {
+        self.clear_cancels_for_owner(owner);
         let cleanup_ids: std::collections::HashSet<u64> =
             self.cleanups.lock().unwrap().keys().copied().collect();
         let (non_cleanup_ids, has_cleanups) = {
@@ -1735,6 +1875,18 @@ static APPLY: OnceLock<&'static ApplyFn> = OnceLock::new();
 
 /// 这个插件声明的 volatile 路径（编译期给定，见 [`build_plugin_with_volatile`]）。
 static VOLATILE_PATHS: OnceLock<&'static [&'static str]> = OnceLock::new();
+/// 扩展静态能力清单（`OP_CAPABILITIES`，句柄 0 预挂载可读）：可选依赖与诊断版本。
+#[derive(Default, Clone)]
+struct StaticCapabilities {
+    optional_inject: Vec<String>,
+    version: Option<String>,
+}
+
+static STATIC_CAPABILITIES: OnceLock<Mutex<StaticCapabilities>> = OnceLock::new();
+
+fn static_capabilities() -> &'static Mutex<StaticCapabilities> {
+    STATIC_CAPABILITIES.get_or_init(|| Mutex::new(StaticCapabilities::default()))
+}
 /// volatile 值的**当前副本**（M4-5）：与原生插件的 `ctx.volatile(path)` 对应——
 /// 插件随取随读，不自己缓存；宿主通过 `OP_VOLATILE_APPLY` 原地更新它。
 ///
@@ -1934,6 +2086,25 @@ pub fn build_plugin_with_schema<A>(
 where
     A: Fn(&Ctx, Json) -> PluginResult + Send + Sync + 'static,
 {
+    build_plugin_with_capabilities(name, inject, &[], volatile, provision, schema, None, apply)
+}
+
+/// 构造完整静态能力声明的插件描述表：同时写入 `optional_inject` 与诊断 `version`
+/// （通过 `OP_CAPABILITIES` 暴露给宿主预挂载审阅，不改 `PluginDesc` 布局）。
+#[allow(clippy::too_many_arguments)]
+pub fn build_plugin_with_capabilities<A>(
+    name: &str,
+    inject: &[&str],
+    optional_inject: &[&str],
+    volatile: &[&'static str],
+    provision: &[&str],
+    schema: Option<&str>,
+    version: Option<&str>,
+    apply: A,
+) -> *const PluginDesc
+where
+    A: Fn(&Ctx, Json) -> PluginResult + Send + Sync + 'static,
+{
     let schema_json: Option<&'static [u8]> = match schema {
         Some(text) => {
             assert!(
@@ -1971,6 +2142,13 @@ where
     // 声明的路径表也要 `'static`（与 id/inject 同样的 `Box::leak` 处理）。
     let volatile: &'static [&'static str] = Box::leak(volatile.to_vec().into_boxed_slice());
     let _ = VOLATILE_PATHS.set(volatile);
+    {
+        let mut caps = static_capabilities()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        caps.optional_inject = optional_inject.iter().map(|s| (*s).to_string()).collect();
+        caps.version = version.map(str::to_string);
+    }
 
     let desc: &'static PluginDesc = Box::leak(Box::new(PluginDesc {
         abi_version: crate::ABI_VERSION,
@@ -2206,6 +2384,25 @@ unsafe fn dispatch(host: &'static HostApi, ctx: u64, op: u32, a: Blob, target: &
             let paths: Vec<&str> = VOLATILE_PATHS.get().copied().unwrap_or(&[]).to_vec();
             target.write(serde_json::json!({ "ret": paths }).to_string().as_bytes())
         }
+        OP_CAPABILITIES => {
+            let caps = static_capabilities()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let mut body = serde_json::Map::new();
+            body.insert(
+                "optionalInject".to_string(),
+                serde_json::json!(caps.optional_inject),
+            );
+            if let Some(version) = caps.version {
+                body.insert("version".to_string(), serde_json::json!(version));
+            }
+            target.write(
+                serde_json::json!({ "ret": Json::Object(body) })
+                    .to_string()
+                    .as_bytes(),
+            )
+        }
         OP_VOLATILE_APPLY => {
             let bytes = match a.try_as_bytes() {
                 Ok(bytes) => bytes,
@@ -2292,6 +2489,49 @@ unsafe fn dispatch(host: &'static HostApi, ctx: u64, op: u32, a: Blob, target: &
             // 只清这个实例的回调与 volatile 副本；同一 cdylib 的其它实例不受影响。
             registry().dispose_owner(ctx);
             forget_volatile(ctx);
+            target.write(b"")
+        }
+        OP_CANCEL => {
+            let bytes = match a.try_as_bytes() {
+                Ok(bytes) => bytes,
+                Err(reason) => {
+                    return write_error(
+                        target,
+                        host.error_format(),
+                        &format!("OP_CANCEL 载荷非法: {reason}"),
+                        "bad_payload",
+                        "protocol",
+                    );
+                }
+            };
+            let payload: Json = serde_json::from_slice(bytes).unwrap_or(Json::Null);
+            let dispatch_id = payload
+                .get("dispatch_id")
+                .and_then(Json::as_u64)
+                .unwrap_or(0);
+            let reason = payload
+                .get("reason")
+                .and_then(Json::as_str)
+                .unwrap_or("已取消：调用方撤销了这次派发");
+            let code = payload
+                .get("code")
+                .and_then(Json::as_str)
+                .unwrap_or("host_cancel");
+            let category = payload
+                .get("category")
+                .and_then(Json::as_str)
+                .unwrap_or("cancel");
+            let certainty = payload
+                .get("certainty")
+                .and_then(Json::as_str)
+                .unwrap_or("unknown");
+            let error = crate::ErrorPayload::new(reason)
+                .with_code(code)
+                .with_category(category)
+                .with_certainty(certainty);
+            if dispatch_id != 0 {
+                registry().fire_cancel(ctx, dispatch_id, error);
+            }
             target.write(b"")
         }
         OP_CALLBACK => {
@@ -2399,7 +2639,9 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 macro_rules! cordis_plugin {
     (
         name: $name:expr,
+        $( version: $version:expr, )?
         $( inject: $inject:expr, )?
+        $( optional_inject: $optional_inject:expr, )?
         $( volatile: $volatile:expr, )?
         $( provision: $provision:expr, )?
         $( schema: $schema:expr, )?
@@ -2410,16 +2652,40 @@ macro_rules! cordis_plugin {
         #[no_mangle]
         pub extern "C" fn cordis_plugin_v1() -> *const $crate::PluginDesc {
             __CORDIS_DESC.get_or_init_catching(|| {
-                $crate::sdk::build_plugin_with_schema(
+                $crate::sdk::build_plugin_with_capabilities(
                     $name,
                     $crate::__inject!($($inject)?),
+                    $crate::__optional_inject!($($optional_inject)?),
                     $crate::__volatile!($($volatile)?),
                     $crate::__provision!($($provision)?),
                     $crate::__schema!($($schema)?),
+                    $crate::__version!($($version)?),
                     $apply,
                 )
             })
         }
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __version {
+    () => {
+        None
+    };
+    ($text:expr) => {
+        Some($text)
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __optional_inject {
+    () => {
+        &[]
+    };
+    ($list:expr) => {
+        &$list
     };
 }
 

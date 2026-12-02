@@ -278,22 +278,38 @@ async fn json_adapter_shape_checks_the_argument_envelope() {
     assert_eq!(methods, vec!["calls".to_string(), "greet".to_string()]);
 
     let not_array = adapter
-        .call(None, "greet".to_string(), json!({ "who": "x" }))
+        .call(
+            cordis::CallContext::detached(None),
+            "greet".to_string(),
+            json!({ "who": "x" }),
+        )
         .await
         .unwrap_err()
         .to_string();
     let wrong_arity = adapter
-        .call(None, "greet".to_string(), json!(["a", "b"]))
+        .call(
+            cordis::CallContext::detached(None),
+            "greet".to_string(),
+            json!(["a", "b"]),
+        )
         .await
         .unwrap_err()
         .to_string();
     let bad_arg = adapter
-        .call(None, "greet".to_string(), json!([42]))
+        .call(
+            cordis::CallContext::detached(None),
+            "greet".to_string(),
+            json!([42]),
+        )
         .await
         .unwrap_err()
         .to_string();
     let ok = adapter
-        .call(None, "greet".to_string(), json!(["z"]))
+        .call(
+            cordis::CallContext::detached(None),
+            "greet".to_string(),
+            json!(["z"]),
+        )
         .await
         .unwrap();
 

@@ -60,6 +60,7 @@ fn plan_spec(id: &str) -> PlanEntrySpec {
         version: "1.0.0".to_string(),
         provides: BTreeMap::new(),
         requires: BTreeMap::new(),
+        optional_requires: BTreeMap::new(),
     }
 }
 

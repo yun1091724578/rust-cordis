@@ -978,7 +978,7 @@ impl ExternService for HungService {
 
     fn call(
         &self,
-        _meta: Option<Config>,
+        _call_ctx: cordis_core::CallContext,
         _method: String,
         _args: Config,
     ) -> BoxFuture<cordis_core::Result<Config>> {
@@ -1297,7 +1297,7 @@ impl ExternService for RegistryService {
 
     fn call(
         &self,
-        _meta: Option<Config>,
+        _call_ctx: cordis_core::CallContext,
         method: String,
         _args: Config,
     ) -> BoxFuture<cordis_core::Result<Config>> {

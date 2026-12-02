@@ -52,6 +52,53 @@ pub struct ParsedInject {
     pub merge_config: bool,
 }
 
+/// 插件静态声明与行级配置合并后的有效 `inject` 视图（升序去重）。
+///
+/// 合并规则：
+/// - `required = plugin_required ∪ row_required`（升序去重）；
+/// - `optional = (plugin_optional ∪ row_optional) \ required`（升序去重，required 优先）；
+/// - [`Self::all`] 返回 `required ∪ optional`（升序去重）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EffectiveInject {
+    pub required: Vec<String>,
+    pub optional: Vec<String>,
+}
+
+impl EffectiveInject {
+    /// 必需与可选依赖的并集（升序去重），即该行的全部声明消费面。
+    pub fn all(&self) -> Vec<String> {
+        let mut all = self.required.clone();
+        all.extend(self.optional.iter().cloned());
+        all.sort();
+        all.dedup();
+        all
+    }
+}
+
+/// 合并插件自述的 `inject` / `optional_inject` 与行级配置 `inject`。
+///
+/// 由 `loader.capabilities()`、`cordis-cli inspect` 与白名单桥接共同调用，
+/// 保证预挂载审阅、运行期报告与权限派生共享同一份合并口径。
+pub fn merge_effective_inject(
+    plugin_required: &[String],
+    plugin_optional: &[String],
+    row_inject: Option<&Config>,
+) -> std::result::Result<EffectiveInject, String> {
+    let mut required = plugin_required.to_vec();
+    let mut optional = plugin_optional.to_vec();
+    if let Some(declared) = row_inject {
+        let parsed = parse_inject(declared)?;
+        required.extend(parsed.required.into_iter().map(|(name, _)| name));
+        optional.extend(parsed.optional);
+    }
+    required.sort();
+    required.dedup();
+    optional.retain(|name| !required.contains(name));
+    optional.sort();
+    optional.dedup();
+    Ok(EffectiveInject { required, optional })
+}
+
 /// 解析行级 `inject`；非法形状报错而不是静默把 `required`/`optional` 当服务名。
 ///
 /// 公开给 `cordis-cli inspect` 复用：装载前的能力审阅与装载时的解析必须

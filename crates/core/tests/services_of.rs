@@ -1,8 +1,8 @@
 //! WP2b：按 fiber 枚举可调用服务（契约锁的数据面）。
 
 use cordis_core::{
-    plugin_fn, App, BoxFuture, Config, Ctx, Disposable, Dyn, ExternService, Inject, Result,
-    ServiceInfo, UID_DISPOSED,
+    plugin_fn, App, BoxFuture, CallContext, Config, Ctx, Disposable, Dyn, ExternService, Inject,
+    Result, ServiceInfo, UID_DISPOSED,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -32,7 +32,7 @@ impl ExternService for Greeter {
 
     fn call(
         &self,
-        _caller_meta: Option<Config>,
+        _call_ctx: CallContext,
         _method: String,
         _args: Config,
     ) -> BoxFuture<Result<Config>> {

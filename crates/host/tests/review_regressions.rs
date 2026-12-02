@@ -16,24 +16,28 @@ fn plan_resolve_finds_common_provider_satisfying_all_requirements() {
             version: Version::parse("1.0.0").unwrap(),
             provides: BTreeMap::from([("svc".into(), Version::parse("1.0.0").unwrap())]),
             requires: BTreeMap::new(),
+            optional_requires: BTreeMap::new(),
         },
         PlanEntry {
             id: "p2".into(),
             version: Version::parse("2.0.0").unwrap(),
             provides: BTreeMap::from([("svc".into(), Version::parse("2.0.0").unwrap())]),
             requires: BTreeMap::new(),
+            optional_requires: BTreeMap::new(),
         },
         PlanEntry {
             id: "consumer-a".into(),
             version: Version::parse("1.0.0").unwrap(),
             provides: BTreeMap::new(),
             requires: BTreeMap::from([("svc".into(), VersionReq::parse(">=1.0.0").unwrap())]),
+            optional_requires: BTreeMap::new(),
         },
         PlanEntry {
             id: "consumer-b".into(),
             version: Version::parse("1.0.0").unwrap(),
             provides: BTreeMap::new(),
             requires: BTreeMap::from([("svc".into(), VersionReq::parse("^1.0.0").unwrap())]),
+            optional_requires: BTreeMap::new(),
         },
     ];
 

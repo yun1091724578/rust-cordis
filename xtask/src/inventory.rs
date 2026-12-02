@@ -238,19 +238,43 @@ const PUBLIC_ITEMS: &[PublicItem] = &[
         item: "Context::correlation_id",
         kind: "fn",
         source: "crates/core/src/context.rs",
-        marker: "pub fn correlation_id(&self)",
+        marker: "/// 读取本上下文绑定的关联标识；未绑定时为 `None`。\n    pub fn correlation_id(&self)",
     },
     PublicItem {
         item: "Context::correlation_id_arc",
         kind: "fn",
         source: "crates/core/src/context.rs",
-        marker: "pub fn correlation_id_arc(&self)",
+        marker: "/// 读取本上下文绑定的共享关联标识（O(1) 引用计数克隆，避免热路径重复堆分配）。\n    pub fn correlation_id_arc(&self)",
     },
     PublicItem {
         item: "Context::spawn_scoped",
         kind: "fn",
         source: "crates/core/src/context.rs",
         marker: "pub fn spawn_scoped<",
+    },
+    PublicItem {
+        item: "CallOptions",
+        kind: "struct",
+        source: "crates/core/src/context.rs",
+        marker: "pub struct CallOptions",
+    },
+    PublicItem {
+        item: "CallContext",
+        kind: "struct",
+        source: "crates/core/src/context.rs",
+        marker: "pub struct CallContext",
+    },
+    PublicItem {
+        item: "Context::call_iface_with",
+        kind: "fn",
+        source: "crates/core/src/context.rs",
+        marker: "pub fn call_iface_with(",
+    },
+    PublicItem {
+        item: "Context::call_iface_stream_with",
+        kind: "fn",
+        source: "crates/core/src/context.rs",
+        marker: "pub fn call_iface_stream_with(",
     },
     PublicItem {
         item: "Ctx",
@@ -421,10 +445,34 @@ const PUBLIC_ITEMS: &[PublicItem] = &[
         marker: "pub struct ErrorPayload",
     },
     PublicItem {
+        item: "classify_error_code",
+        kind: "fn",
+        source: "crates/core/src/error.rs",
+        marker: "pub fn classify_error_code<",
+    },
+    PublicItem {
+        item: "to_error_payload",
+        kind: "fn",
+        source: "crates/core/src/error.rs",
+        marker: "pub fn to_error_payload(",
+    },
+    PublicItem {
         item: "Plugin::version",
         kind: "method",
         source: "crates/core/src/store.rs",
         marker: "/// 可选的插件版本（诊断/身份用，不是 ABI 授权）。",
+    },
+    PublicItem {
+        item: "Plugin::optional_inject",
+        kind: "method",
+        source: "crates/core/src/store.rs",
+        marker: "/// **可选依赖声明**：这个插件声明自己可能消费、但不阻塞激活的服务键。",
+    },
+    PublicItem {
+        item: "with_optional_inject",
+        kind: "fn",
+        source: "crates/core/src/store.rs",
+        marker: "pub fn with_optional_inject(",
     },
     PublicItem {
         item: "Plugin::config_schema",
@@ -455,6 +503,30 @@ const PUBLIC_ITEMS: &[PublicItem] = &[
         kind: "fn",
         source: "crates/abi/src/sdk.rs",
         marker: "pub fn build_plugin_with_schema<",
+    },
+    PublicItem {
+        item: "build_plugin_with_capabilities",
+        kind: "fn",
+        source: "crates/abi/src/sdk.rs",
+        marker: "pub fn build_plugin_with_capabilities<",
+    },
+    PublicItem {
+        item: "Ctx::on_cancel",
+        kind: "fn",
+        source: "crates/abi/src/sdk.rs",
+        marker: "pub fn on_cancel<",
+    },
+    PublicItem {
+        item: "Ctx::call_iface_abortable",
+        kind: "fn",
+        source: "crates/abi/src/sdk.rs",
+        marker: "pub fn call_iface_abortable<",
+    },
+    PublicItem {
+        item: "Ctx::call_iface_detailed_abortable",
+        kind: "fn",
+        source: "crates/abi/src/sdk.rs",
+        marker: "pub fn call_iface_detailed_abortable<",
     },
     PublicItem {
         item: "Ctx::require_detailed",
@@ -703,6 +775,24 @@ const PUBLIC_ITEMS: &[PublicItem] = &[
         marker: "pub struct MethodAllowList",
     },
     PublicItem {
+        item: "MethodAllowList::allow_row_declared_injects",
+        kind: "fn",
+        source: "crates/host/src/policy.rs",
+        marker: "pub fn allow_row_declared_injects(",
+    },
+    PublicItem {
+        item: "MethodAllowList::allow_row_capabilities",
+        kind: "fn",
+        source: "crates/host/src/policy.rs",
+        marker: "pub fn allow_row_capabilities(",
+    },
+    PublicItem {
+        item: "MethodAllowList::allow_plugin_declared_injects",
+        kind: "fn",
+        source: "crates/host/src/policy.rs",
+        marker: "pub fn allow_plugin_declared_injects(",
+    },
+    PublicItem {
         item: "set_method_allow_list_for",
         kind: "fn",
         source: "crates/host/src/policy.rs",
@@ -925,10 +1015,28 @@ const PUBLIC_ITEMS: &[PublicItem] = &[
         marker: "/// 插件自述的配置 schema（合法 JSON 对象时返回原文）。",
     },
     PublicItem {
+        item: "Capabilities::optional_inject",
+        kind: "fn",
+        source: "crates/host/src/lib.rs",
+        marker: "/// 插件自述的静态可选依赖（不阻塞挂载，也不参与声明级环检测）。",
+    },
+    PublicItem {
         item: "Capabilities::origin",
         kind: "fn",
         source: "crates/host/src/lib.rs",
         marker: "pub fn origin(&self) -> &'static str",
+    },
+    PublicItem {
+        item: "LoadedPlugin::optional_inject",
+        kind: "fn",
+        source: "crates/host/src/lib.rs",
+        marker: "/// 插件声明的静态可选依赖（经 `OP_CAPABILITIES` 预挂载读取；旧插件 ⇒ 空）。",
+    },
+    PublicItem {
+        item: "LoadedPlugin::version",
+        kind: "fn",
+        source: "crates/host/src/lib.rs",
+        marker: "/// 插件自述的诊断版本（经 `OP_CAPABILITIES` 读取；旧插件 ⇒ `None`）。",
     },
     PublicItem {
         item: "LoadedPlugin::schema",
@@ -1111,6 +1219,18 @@ const PUBLIC_ITEMS: &[PublicItem] = &[
         marker: "pub struct Entry",
     },
     PublicItem {
+        item: "EffectiveInject",
+        kind: "struct",
+        source: "crates/host/src/patch.rs",
+        marker: "pub struct EffectiveInject",
+    },
+    PublicItem {
+        item: "merge_effective_inject",
+        kind: "fn",
+        source: "crates/host/src/patch.rs",
+        marker: "pub fn merge_effective_inject(",
+    },
+    PublicItem {
         item: "service",
         kind: "attribute macro",
         source: "crates/macros/src/lib.rs",
@@ -1176,6 +1296,20 @@ const PAYLOADS: &[Payload] = &[
         marker: "pub const OP_CLEANUP",
     },
     Payload {
+        entry: "OP_CAPABILITIES",
+        request: "handle = 0、空正文（只读元数据，允许 STATUS_TOO_SMALL 扩容重试）",
+        response: "{\"optionalInject\": [服务键...], \"version\": \"...\" | null}；旧插件返回 STATUS_UNSUPPORTED",
+        source: ABI_SOURCE,
+        marker: "pub const OP_CAPABILITIES",
+    },
+    Payload {
+        entry: "OP_CANCEL",
+        request: "{\"dispatch_id\": <u64>, \"reason\": ..., \"code\": ..., \"category\": ..., \"certainty\": ...}",
+        response: "空正文 + STATUS_OK / STATUS_UNSUPPORTED（旧插件静默降级）",
+        source: ABI_SOURCE,
+        marker: "pub const OP_CANCEL",
+    },
+    Payload {
         entry: "ctx_get",
         request: "服务名",
         response: "{\"value\": ...} / {\"missing\": true}",
@@ -1227,7 +1361,7 @@ const PAYLOADS: &[Payload] = &[
     Payload {
         entry: "ctx_call_iface",
         request: "service + version + method + args + cb",
-        response: "内联 {\"pending\":false,\"result\":...} / {\"pending\":false,\"error\":...} / {\"pending\":true}；异步 cb 的 args[0] 带 result/error；能力位为 1 时 error 带结构化兄弟字段",
+        response: "内联 {\"pending\":false,\"result\":...,\"dispatch_id\":...} / {\"pending\":false,\"error\":...,\"dispatch_id\":...} / {\"pending\":true,\"dispatch_id\":...}；异步 cb 的 args[0] 带 result/error；能力位为 1 时 error 带结构化兄弟字段",
         source: "crates/host/src/ffi_exports.rs",
         marker: "fn host_ctx_call_iface(",
     },
@@ -1729,7 +1863,7 @@ pub struct Q {
     #[test]
     fn real_catalog_counts_are_pinned() {
         let abi = read(&repo_root(), ABI_SOURCE).expect("读取 ABI 源码");
-        assert_eq!(scan_constants(&abi).len(), 23, "ABI 常量数量漂移");
+        assert_eq!(scan_constants(&abi).len(), 25, "ABI 常量数量漂移");
         let structs = scan_structs(&abi).expect("ABI 结构体必须可解析");
         assert_eq!(structs.len(), 4, "ABI 结构体数量漂移");
         assert_eq!(
@@ -1737,8 +1871,8 @@ pub struct Q {
             42,
             "ABI 字段总数漂移"
         );
-        assert_eq!(PUBLIC_ITEMS.len(), 179, "受控公开入口数量漂移");
-        assert_eq!(PAYLOADS.len(), 33, "载荷清单数量漂移");
+        assert_eq!(PUBLIC_ITEMS.len(), 199, "受控公开入口数量漂移");
+        assert_eq!(PAYLOADS.len(), 35, "载荷清单数量漂移");
     }
 
     #[test]
@@ -1747,6 +1881,8 @@ pub struct Q {
         for expected in [
             "`ABI_VERSION`",
             "`STATUS_ERR`",
+            "`OP_CAPABILITIES`",
+            "`OP_CANCEL`",
             "`PluginDesc`",
             "`HostApi`",
             "`probe_capabilities`",
@@ -1755,7 +1891,12 @@ pub struct Q {
             "`service`",
             "`service_impl`",
             "`Context`",
+            "`CallContext`",
+            "`CallOptions`",
+            "`Context::call_iface_with`",
             "`Context::spawn_scoped`",
+            "`Plugin::optional_inject`",
+            "`classify_error_code`",
             "`ReloadDeferred`",
             "`LifecyclePolicy`",
             "`CloseReport`",
@@ -1766,6 +1907,7 @@ pub struct Q {
             "`CorrelatedPendingRow`",
             "`StreamSink::fail_error`",
             "`Ctx::stream_fail_payload`",
+            "`Ctx::on_cancel`",
             "`DERIVED_HANDLE_TAG`",
             "`ErrorPayload`",
             "`call_plugin_detailed`",

@@ -639,6 +639,7 @@ fn dummy_instance(name: &str) -> Instance {
     let _ = name;
     let app = Box::leak(Box::new(cordis_core::App::new()));
     Instance {
+        handle: 0,
         ctx: app.root.clone(),
         call: fake_call,
         dispatches: Arc::new(Mutex::new(HashMap::new())),
@@ -2306,7 +2307,7 @@ impl ExternService for NoRuntimeService {
 
     fn call(
         &self,
-        _caller_meta: Option<Config>,
+        _call_ctx: CallContext,
         _method: String,
         _args: Config,
     ) -> BoxFuture<Result<Config>> {
@@ -2717,7 +2718,7 @@ async fn r4_p0_ctx_use_child_handle_cannot_impersonate_child_identity_or_inject(
         }
         fn call(
             &self,
-            _caller_meta: Option<Config>,
+            _call_ctx: CallContext,
             _method: String,
             _args: Config,
         ) -> BoxFuture<cordis_core::Result<Config>> {

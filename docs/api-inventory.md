@@ -19,6 +19,8 @@
 | `OP_PING` | `u32` | `5` | `crates/abi/src/lib.rs` |
 | `OP_VOLATILE_PATHS` | `u32` | `6` | `crates/abi/src/lib.rs` |
 | `OP_VOLATILE_APPLY` | `u32` | `7` | `crates/abi/src/lib.rs` |
+| `OP_CAPABILITIES` | `u32` | `8` | `crates/abi/src/lib.rs` |
+| `OP_CANCEL` | `u32` | `9` | `crates/abi/src/lib.rs` |
 | `KIND_EVENT` | `&str` | `"event"` | `crates/abi/src/lib.rs` |
 | `KIND_IFACE` | `&str` | `"iface"` | `crates/abi/src/lib.rs` |
 | `KIND_DISPATCH` | `&str` | `"dispatch"` | `crates/abi/src/lib.rs` |
@@ -117,6 +119,10 @@
 | `Context::correlation_id` | fn | `crates/core/src/context.rs` |
 | `Context::correlation_id_arc` | fn | `crates/core/src/context.rs` |
 | `Context::spawn_scoped` | fn | `crates/core/src/context.rs` |
+| `CallOptions` | struct | `crates/core/src/context.rs` |
+| `CallContext` | struct | `crates/core/src/context.rs` |
+| `Context::call_iface_with` | fn | `crates/core/src/context.rs` |
+| `Context::call_iface_stream_with` | fn | `crates/core/src/context.rs` |
 | `Ctx` | type alias | `crates/core/src/context.rs` |
 | `Fiber` | struct | `crates/core/src/fiber.rs` |
 | `Fiber::spawn_scoped` | fn | `crates/core/src/fiber.rs` |
@@ -145,12 +151,20 @@
 | `ResolveError` | enum | `crates/core/src/store.rs` |
 | `IfaceVersionMismatch` | struct | `crates/core/src/dyn_value.rs` |
 | `ErrorPayload` | struct | `crates/abi/src/error.rs` |
+| `classify_error_code` | fn | `crates/core/src/error.rs` |
+| `to_error_payload` | fn | `crates/core/src/error.rs` |
 | `Plugin::version` | method | `crates/core/src/store.rs` |
+| `Plugin::optional_inject` | method | `crates/core/src/store.rs` |
+| `with_optional_inject` | fn | `crates/core/src/store.rs` |
 | `Plugin::config_schema` | method | `crates/core/src/store.rs` |
 | `PendingReason` | enum | `crates/core/src/fiber.rs` |
 | `PendingInject` | struct | `crates/core/src/fiber.rs` |
 | `Fiber::pending_injects` | fn | `crates/core/src/fiber.rs` |
 | `build_plugin_with_schema` | fn | `crates/abi/src/sdk.rs` |
+| `build_plugin_with_capabilities` | fn | `crates/abi/src/sdk.rs` |
+| `Ctx::on_cancel` | fn | `crates/abi/src/sdk.rs` |
+| `Ctx::call_iface_abortable` | fn | `crates/abi/src/sdk.rs` |
+| `Ctx::call_iface_detailed_abortable` | fn | `crates/abi/src/sdk.rs` |
 | `Ctx::require_detailed` | fn | `crates/abi/src/sdk.rs` |
 | `Ctx::set_detailed` | fn | `crates/abi/src/sdk.rs` |
 | `Ctx::call_iface_detailed` | fn | `crates/abi/src/sdk.rs` |
@@ -192,6 +206,9 @@
 | `set_startup_policy_for` | fn | `crates/host/src/policy.rs` |
 | `startup_policy_for` | fn | `crates/host/src/policy.rs` |
 | `MethodAllowList` | struct | `crates/host/src/policy.rs` |
+| `MethodAllowList::allow_row_declared_injects` | fn | `crates/host/src/policy.rs` |
+| `MethodAllowList::allow_row_capabilities` | fn | `crates/host/src/policy.rs` |
+| `MethodAllowList::allow_plugin_declared_injects` | fn | `crates/host/src/policy.rs` |
 | `set_method_allow_list_for` | fn | `crates/host/src/policy.rs` |
 | `method_allow_list_for` | fn | `crates/host/src/policy.rs` |
 | `open_verified` | fn | `crates/host/src/lib.rs` |
@@ -229,7 +246,10 @@
 | `probe_capabilities_in` | fn | `crates/host/src/lib.rs` |
 | `Capabilities` | struct | `crates/host/src/lib.rs` |
 | `Capabilities::schema` | fn | `crates/host/src/lib.rs` |
+| `Capabilities::optional_inject` | fn | `crates/host/src/lib.rs` |
 | `Capabilities::origin` | fn | `crates/host/src/lib.rs` |
+| `LoadedPlugin::optional_inject` | fn | `crates/host/src/lib.rs` |
+| `LoadedPlugin::version` | fn | `crates/host/src/lib.rs` |
 | `LoadedPlugin::schema` | fn | `crates/host/src/lib.rs` |
 | `PendingRow` | struct | `crates/host/src/loader.rs` |
 | `LoaderState::pending_report` | fn | `crates/host/src/loader.rs` |
@@ -260,6 +280,8 @@
 | `reload_one_report` | fn | `crates/host/src/loader.rs` |
 | `reload_one_with_plugin` | fn | `crates/host/src/loader.rs` |
 | `Entry` | struct | `crates/host/src/patch.rs` |
+| `EffectiveInject` | struct | `crates/host/src/patch.rs` |
+| `merge_effective_inject` | fn | `crates/host/src/patch.rs` |
 | `service` | attribute macro | `crates/macros/src/lib.rs` |
 | `service_impl` | attribute macro | `crates/macros/src/lib.rs` |
 
@@ -274,6 +296,8 @@
 | `OP_VOLATILE_APPLY` | {"paths": [{"path": ..., "value": ...}]} | 空正文 + STATUS_OK；失败 STATUS_ERR（文本或 ErrorPayload） | `crates/abi/src/lib.rs` |
 | `OP_DISPOSE` | 空 | 空正文 + STATUS_OK | `crates/abi/src/lib.rs` |
 | `OP_CLEANUP` | {"id": <u64>} | 空正文 + STATUS_OK | `crates/abi/src/lib.rs` |
+| `OP_CAPABILITIES` | handle = 0、空正文（只读元数据，允许 STATUS_TOO_SMALL 扩容重试） | {"optionalInject": [服务键...], "version": "..." \| null}；旧插件返回 STATUS_UNSUPPORTED | `crates/abi/src/lib.rs` |
+| `OP_CANCEL` | {"dispatch_id": <u64>, "reason": ..., "code": ..., "category": ..., "certainty": ...} | 空正文 + STATUS_OK / STATUS_UNSUPPORTED（旧插件静默降级） | `crates/abi/src/lib.rs` |
 | `ctx_get` | 服务名 | {"value": ...} / {"missing": true} | `crates/host/src/ffi_exports.rs` |
 | `ctx_provide` | name + value_json | disposer JSON | `crates/host/src/ffi_exports.rs` |
 | `ctx_on` | event + cb | 空正文 + STATUS_OK | `crates/host/src/ffi_exports.rs` |
@@ -281,7 +305,7 @@
 | `ctx_emit` | {"mode": ..., "args": [...]} | 内联 {"pending":false,"result":...,"dispatch_id":...}；无 cb 时 {"dispatch_id":...}；异步 cb 的 args[0] 带 result/error；能力位为 1 时 error 带结构化兄弟字段 | `crates/host/src/ffi_exports.rs` |
 | `log` | level + message | STATUS_OK | `crates/host/src/ffi_exports.rs` |
 | `ctx_provide_iface` | name + version + methods + cb | 空正文 + STATUS_OK | `crates/host/src/ffi_exports.rs` |
-| `ctx_call_iface` | service + version + method + args + cb | 内联 {"pending":false,"result":...} / {"pending":false,"error":...} / {"pending":true}；异步 cb 的 args[0] 带 result/error；能力位为 1 时 error 带结构化兄弟字段 | `crates/host/src/ffi_exports.rs` |
+| `ctx_call_iface` | service + version + method + args + cb | 内联 {"pending":false,"result":...,"dispatch_id":...} / {"pending":false,"error":...,"dispatch_id":...} / {"pending":true,"dispatch_id":...}；异步 cb 的 args[0] 带 result/error；能力位为 1 时 error 带结构化兄弟字段 | `crates/host/src/ffi_exports.rs` |
 | `ctx_dispatch` | mode + event + args + cb | 内联 {"pending":false,"result":...,"dispatch_id":...} / {"pending":false,"error":...,"dispatch_id":...} / {"pending":true,"dispatch_id":...}；能力位为 1 时 error 带结构化兄弟字段 | `crates/host/src/ffi_exports.rs` |
 | `ctx_require` | 服务名 | {"value": ...} / STATUS_ERR + ResolveError（文本或 ErrorPayload） | `crates/host/src/ffi_exports.rs` |
 | `ctx_set` | name + value_json | 空正文 + STATUS_OK | `crates/host/src/ffi_exports.rs` |

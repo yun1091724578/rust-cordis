@@ -1,7 +1,7 @@
 //! 内核级调用方身份（`CallerIdentity`）与调用授权钩子（`CallAuthHook`）契约测试。
 
 use cordis_core::{
-    plugin_fn, App, BoxFuture, CallerIdentity, Config, Ctx, ExternService, Inject,
+    plugin_fn, App, BoxFuture, CallContext, CallerIdentity, Config, Ctx, ExternService, Inject,
     MethodUnauthorized, Result, StreamSink, UID_DISPOSED, UID_ROOT,
 };
 use serde_json::json;
@@ -28,7 +28,7 @@ impl ExternService for CountingIface {
 
     fn call(
         &self,
-        _caller_meta: Option<Config>,
+        _call_ctx: CallContext,
         method: String,
         _args: Config,
     ) -> BoxFuture<Result<Config>> {
@@ -38,7 +38,7 @@ impl ExternService for CountingIface {
 
     fn call_stream(
         &self,
-        _caller_meta: Option<Config>,
+        _call_ctx: CallContext,
         method: String,
         _args: Config,
         sink: StreamSink,

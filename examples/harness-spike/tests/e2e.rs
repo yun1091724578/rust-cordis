@@ -373,7 +373,7 @@ async fn replacing_the_llm_adapter_keeps_the_consumer_epoch() {
 
 #[tokio::test]
 async fn r2_p2_scoped_tool_shadows_global_tool_with_same_name() {
-    use cordis_core::{BoxFuture, Config, ExternService, Result as CoreResult};
+    use cordis_core::{BoxFuture, CallContext, Config, ExternService, Result as CoreResult};
 
     struct ConstTool(&'static str);
     impl ExternService for ConstTool {
@@ -388,7 +388,7 @@ async fn r2_p2_scoped_tool_shadows_global_tool_with_same_name() {
         }
         fn call(
             &self,
-            _meta: Option<Config>,
+            _call_ctx: CallContext,
             _method: String,
             _args: Config,
         ) -> BoxFuture<CoreResult<Config>> {
@@ -480,7 +480,7 @@ async fn r3_p2_agent_scope_anchor_drops_and_tool_plugin_unregisters_on_dispose()
 
 #[tokio::test]
 async fn r3_p2_child_scope_tool_shadows_parent_and_global_across_hooks_and_catalog() {
-    use cordis_core::{BoxFuture, Config, ExternService, Result as CoreResult};
+    use cordis_core::{BoxFuture, CallContext, Config, ExternService, Result as CoreResult};
 
     struct TaggedIface(&'static str);
     impl ExternService for TaggedIface {
@@ -495,7 +495,7 @@ async fn r3_p2_child_scope_tool_shadows_parent_and_global_across_hooks_and_catal
         }
         fn call(
             &self,
-            _meta: Option<Config>,
+            _call_ctx: CallContext,
             _method: String,
             _args: Config,
         ) -> BoxFuture<CoreResult<Config>> {

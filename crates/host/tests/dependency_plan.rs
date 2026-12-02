@@ -39,6 +39,7 @@ fn spec(
             .iter()
             .map(|(key, req)| (key.to_string(), req.to_string()))
             .collect(),
+        optional_requires: BTreeMap::new(),
     }
 }
 

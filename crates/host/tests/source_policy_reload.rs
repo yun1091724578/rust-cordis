@@ -342,6 +342,7 @@ impl PluginSource for SidecarSource {
             version: manifest.version,
             provides: manifest.provides,
             requires: manifest.requires,
+            optional_requires: manifest.optional_requires,
         }))
     }
 }

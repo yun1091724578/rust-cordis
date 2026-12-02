@@ -430,7 +430,7 @@ impl ExternService for PluginIface {
 
     fn call(
         &self,
-        caller_meta: Option<Config>,
+        call_ctx: CallContext,
         method: String,
         args: Config,
     ) -> BoxFuture<Result<Config>> {
@@ -438,6 +438,8 @@ impl ExternService for PluginIface {
         let provider_handle = self.provider_handle;
         let service = self.service.clone();
         let dispatcher = self.dispatcher;
+        let cancel = Some(call_ctx.caller_cancel().clone());
+        let caller_meta = call_ctx.into_caller_meta();
         Box::pin(async move {
             let mut payload = json!({
                 "kind": KIND_IFACE,
@@ -452,8 +454,9 @@ impl ExternService for PluginIface {
                 payload["meta"] = meta;
             }
             // M2：接口方法可以挂起（返回 `STATUS_PENDING` 后由 `ctx_fulfill` 结算）；
-            // M2b/M2c：接口调用不是 waterfall、不从调用方带令牌，但**父节点**照记
-            //（它是被谁在回调里发起的，取消级联要追得到）。
+            // 传入调用方侧取消令牌（显式令牌 / 调用方卸载 / Future 丢弃），触发后
+            // `settle` 会撤销派发记录并向 T2 插件投递 `OP_CANCEL`；提供方自身卸载仍走
+            // teardown 排水（保持 `host_lifecycle` 语义）。
             let parent = scope_top().map(|(_, id)| id);
             match unsafe {
                 call_inbound(
@@ -462,7 +465,7 @@ impl ExternService for PluginIface {
                     OP_CALLBACK,
                     payload,
                     parent,
-                    None,
+                    cancel,
                     None,
                     None,
                     true,
@@ -484,11 +487,11 @@ impl ExternService for PluginIface {
     /// - 插件直接给了一件值 ⇒ 它就是**长度 1 的流**（与内核默认实现同义；
     ///   插件若已经自己推完并收尾，这件返回值被忽略）；
     /// - 插件返回 `STATUS_PENDING` ⇒ 就这么返回：块稍后经 `ctx_stream_push` 到达，
-    ///   收尾 / 失败 / 消费者离场都会由观察者把记录摘掉；
+    ///   收尾 / 失败 / 消费者离场都会由观察者把记录摘掉（离场同时触发 `OP_CANCEL`）；
     /// - 插件同步失败 ⇒ 流以失败收场，同时把错误交给调用方。
     fn call_stream(
         &self,
-        caller_meta: Option<Config>,
+        call_ctx: CallContext,
         method: String,
         args: Config,
         sink: StreamSink,
@@ -497,6 +500,9 @@ impl ExternService for PluginIface {
         let provider_handle = self.provider_handle;
         let service = self.service.clone();
         let dispatcher = self.dispatcher;
+        let has_caller_cancel = call_ctx.has_caller_cancel_source();
+        let cancel = has_caller_cancel.then(|| call_ctx.caller_cancel().clone());
+        let caller_meta = call_ctx.into_caller_meta();
         Box::pin(async move {
             let mut payload = json!({
                 "kind": KIND_IFACE,
@@ -518,7 +524,7 @@ impl ExternService for PluginIface {
                     OP_CALLBACK,
                     payload,
                     parent,
-                    None,
+                    cancel,
                     None,
                     Some(record_sink),
                     false,
@@ -531,10 +537,11 @@ impl ExternService for PluginIface {
                     }
                     Ok(())
                 }
-                // 流式挂起：记录归流观察者所有（流收尾时摘除）。若配了派发看门狗，
-                // 派生一个 settle 任务执行超时策略；超时会 revoke 记录并以错误收流。
+                // 流式挂起：记录归流观察者所有（流收尾时摘除）。若配了派发看门狗或存在调用方侧
+                // 取消源（显式 `CallOptions::with_cancel` / 调用方卸载），派生 settle 任务实时监听
+                // 超时与取消，触发后立即 `revoke_dispatch`（失败收流 + 级联取消 + `OP_CANCEL`）。
                 Ok(Inbound::Pending(pending)) => {
-                    if provider.dispatch_policy.timeout_ms.is_some()
+                    if (provider.dispatch_policy.timeout_ms.is_some() || has_caller_cancel)
                         && tokio::runtime::Handle::try_current().is_ok()
                     {
                         spawn_stream_settle(&provider, pending).map_err(Error::from)?;
@@ -727,33 +734,10 @@ pub(crate) unsafe extern "C" fn host_ctx_call_iface(
             let timeout_service = service.clone();
             let timeout_method = method.clone();
             let error_format = resolved.instance.error_format;
-            let future = resolved.ctx.call_iface(&service, version, &method, parsed);
-            let trace = traced.then(|| {
-                Arc::new(IfaceTrace {
-                    store: resolved.instance.ctx.store.clone(),
-                    name: format!("{service}.{method}"),
-                    callee_plugin: service.clone(),
-                    caller_uid: resolved
-                        .ctx
-                        .fiber_opt()
-                        .map(|fiber| fiber.uid())
-                        .unwrap_or(cordis_core::UID_ROOT),
-                    parent_call_id: trace_parent.unwrap_or(0),
-                    correlation_id: trace_correlation.clone(),
-                    started: std::time::Instant::now(),
-                })
-            });
-            let future = with_iface_timeout(
-                future,
-                timeout_service,
-                timeout_method,
-                resolved.instance.dispatch_policy,
-                trace.clone(),
-            );
             let consumer = resolved.owner;
-            // 把这次 iface 调用登记成消费者实例的一条在飞记录：
-            // 消费者卸载时 `apply_via` 的排水会把它撤掉，避免延迟 on_done 打进已释放的库。
-            // 容量拒绝时直接返回：future 还没有被 poll，提供者代码不会执行。
+            // 先完成派发容量准入并登记节点：容量拒绝时绝不解析服务也不执行提供者代码；
+            // 同时把该派发的取消令牌透传给 `call_iface_with`，使 T2 `ctx.abort(dispatch_id)`
+            // 能立刻唤醒下游 T1 `CallContext::cancel()` 或向下游 T2 投递 `OP_CANCEL`。
             let iface_id = next_dispatch_id();
             let parent = scope_top().map(|(_, id)| id);
             let (cancel, done) = insert_dispatch_task(
@@ -768,12 +752,41 @@ pub(crate) unsafe extern "C" fn host_ctx_call_iface(
                         continuation,
                         kind: ContinuationKind::Iface,
                         trace_parent,
-                        trace_correlation,
+                        trace_correlation: trace_correlation.clone(),
                     }),
                     stream: None,
                 },
             )
             .map_err(|(payload, _)| payload)?;
+            let future = resolved.ctx.call_iface_with(
+                &service,
+                version,
+                &method,
+                parsed,
+                CallOptions::new().with_cancel(cancel.clone()),
+            );
+            let trace = traced.then(|| {
+                Arc::new(IfaceTrace {
+                    store: resolved.instance.ctx.store.clone(),
+                    name: format!("{service}.{method}"),
+                    callee_plugin: service.clone(),
+                    caller_uid: resolved
+                        .ctx
+                        .fiber_opt()
+                        .map(|fiber| fiber.uid())
+                        .unwrap_or(cordis_core::UID_ROOT),
+                    parent_call_id: trace_parent.unwrap_or(0),
+                    correlation_id: trace_correlation,
+                    started: std::time::Instant::now(),
+                })
+            });
+            let future = with_iface_timeout(
+                future,
+                timeout_service,
+                timeout_method,
+                resolved.instance.dispatch_policy,
+                trace.clone(),
+            );
             let deliver: Arc<dyn Fn(Result<Config>) + Send + Sync> = Arc::new(move |result| {
                 let payload = json!({
                     "kind": KIND_IFACE,
@@ -813,10 +826,15 @@ pub(crate) unsafe extern "C" fn host_ctx_call_iface(
                 // 摘走节点并通过 `OP_CALLBACK` 结算续延，此时返回 `pending: true` 避免双重结算。
                 Ok(Some(result)) => {
                     if !unregister_dispatch_node(consumer, iface_id) {
-                        return Ok(json!({ "pending": true }).to_string());
+                        return Ok(json!({ "pending": true, "dispatch_id": iface_id }).to_string());
                     }
                     match result {
-                        Ok(value) => Ok(json!({ "pending": false, "result": value }).to_string()),
+                        Ok(value) => Ok(json!({
+                            "pending": false,
+                            "result": value,
+                            "dispatch_id": iface_id,
+                        })
+                        .to_string()),
                         // 并发收紧白名单时，内核 `call_iface` 复检仍可能返回 `MethodUnauthorized`：
                         // 统一收口为 `STATUS_ERR` + 结构化 `ErrorPayload`，避免协议形态漂移为 `STATUS_OK` 内联错。
                         Err(err)
@@ -827,7 +845,10 @@ pub(crate) unsafe extern "C" fn host_ctx_call_iface(
                             Err(payload_of(err.as_ref()))
                         }
                         Err(err) => {
-                            let mut response = json!({ "pending": false });
+                            let mut response = json!({
+                                "pending": false,
+                                "dispatch_id": iface_id,
+                            });
                             if let Value::Object(map) = &mut response {
                                 if let Value::Object(error) =
                                     error_arg(error_format, &payload_of(err.as_ref()))
@@ -839,14 +860,14 @@ pub(crate) unsafe extern "C" fn host_ctx_call_iface(
                         }
                     }
                 }
-                // 未就绪：结果会通过 `OP_CALLBACK` 送到同一个续延 id 上。
-                Ok(None) => Ok(json!({ "pending": true }).to_string()),
+                // 未就绪：结果会通过 `OP_CALLBACK` 送到同一个续延 id 上；返回 `dispatch_id` 供 `ctx.abort` 取消。
+                Ok(None) => Ok(json!({ "pending": true, "dispatch_id": iface_id }).to_string()),
                 Err(DeferFailure::NoRuntime(message)) => {
                     if let Some(trace) = trace.as_ref() {
                         trace.record("host_call");
                     }
                     if !unregister_dispatch_node(consumer, iface_id) {
-                        return Ok(json!({ "pending": true }).to_string());
+                        return Ok(json!({ "pending": true, "dispatch_id": iface_id }).to_string());
                     }
                     Err(ErrorPayload::new(message)
                         .with_code("host_call")
@@ -859,7 +880,7 @@ pub(crate) unsafe extern "C" fn host_ctx_call_iface(
                         trace.record(&payload.code);
                     }
                     if !unregister_dispatch_node(consumer, iface_id) {
-                        return Ok(json!({ "pending": true }).to_string());
+                        return Ok(json!({ "pending": true, "dispatch_id": iface_id }).to_string());
                     }
                     Err(payload)
                 }
@@ -971,6 +992,46 @@ pub(crate) fn deliver_abort_direct(instance: &Instance, outbound: Outbound, erro
         )
     } {
         eprintln!("[cordis] 卸载期取消交付失败: {message}");
+    }
+}
+
+/// 向存活的 T2 插件投递单次入站派发的主动取消通知（`OP_CANCEL`）。
+///
+/// 纪律：
+/// - 调用方必须持有有效 `ActiveCall` lease 且已释放所有表锁；
+/// - 旧插件返回 `STATUS_UNSUPPORTED` 时静默忽略（前向兼容）；
+/// - 不压入 `CALL_SCOPE`（不产生伪业务 trace span）。
+pub(crate) fn deliver_cancel_direct(instance: &Instance, dispatch_id: u64, error: &ErrorPayload) {
+    let payload = json!({
+        "dispatch_id": dispatch_id,
+        "code": error.code,
+        "category": error.category,
+        "certainty": error.certainty,
+        "reason": error.error,
+    })
+    .to_string();
+    match unsafe {
+        call_op(
+            instance.call,
+            instance.handle,
+            cordis_abi::OP_CANCEL,
+            &payload,
+            instance.error_format,
+        )
+    } {
+        Ok(CallOutcome::Ok(_)) | Ok(CallOutcome::Unsupported) => {}
+        Ok(CallOutcome::Err(err)) => {
+            eprintln!(
+                "[cordis] OP_CANCEL 投递失败（handle {}；dispatch {dispatch_id}）：{}",
+                instance.handle, err.error
+            );
+        }
+        Err(message) => {
+            eprintln!(
+                "[cordis] OP_CANCEL 投递出错（handle {}；dispatch {dispatch_id}）：{message}",
+                instance.handle
+            );
+        }
     }
 }
 

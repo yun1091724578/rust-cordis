@@ -70,7 +70,6 @@ const CRATE_RULES: &[CrateRule] = &[
         tier: 1,
         forbidden_deps: &[
             "reqwest",
-            "rust-cordis-abi",
             "rust-cordis-host",
             "rust-cordis-sdk",
             "rust-cordis-macros",
@@ -1021,6 +1020,8 @@ fn check_metadata_dag(metadata: &JsonValue, repo_root: &Path, rules: &[CrateRule
             continue;
         };
         let mut tokio_dep_keys: BTreeSet<String> = BTreeSet::from(["tokio".to_string()]);
+        let mut abi_dep_keys: BTreeSet<String> =
+            BTreeSet::from(["rust-cordis-abi".to_string(), "cordis-abi".to_string()]);
         if let Some(deps) = pkg.get("dependencies").and_then(JsonValue::as_array) {
             for dep in deps {
                 // 只约束常规与构建依赖（kind == null 或 "build"）；dev-dependencies 允许测试用 tokio 等。
@@ -1033,6 +1034,30 @@ fn check_metadata_dag(metadata: &JsonValue, repo_root: &Path, rules: &[CrateRule
                 };
                 if rule.forbidden_deps.contains(&dep_name) {
                     violations.push(format!("{name} (tier {}) 禁止依赖 `{dep_name}`", rule.tier));
+                }
+                // `rust-cordis-core` 只允许依赖 `rust-cordis-abi` 的纯数据错误子集（`default-features = false`
+                // 且不启用任何 feature），绝不允许拖入 C ABI / FFI / `unsafe` 符号。
+                if name == "rust-cordis-core" && dep_name == "rust-cordis-abi" {
+                    if let Some(rename) = dep.get("rename").and_then(JsonValue::as_str) {
+                        abi_dep_keys.insert(rename.to_string());
+                    }
+                    let uses_default = dep
+                        .get("uses_default_features")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(true);
+                    if uses_default {
+                        violations.push(
+                            "rust-cordis-core (tier 1) 依赖 `rust-cordis-abi` 必须设置 `default-features = false`（禁止开启 FFI）"
+                                .to_string(),
+                        );
+                    }
+                    if let Some(features) = dep.get("features").and_then(JsonValue::as_array) {
+                        for feat in features.iter().filter_map(JsonValue::as_str) {
+                            violations.push(format!(
+                                "rust-cordis-core (tier 1) 禁止开启 `rust-cordis-abi` 的 feature `{feat}`"
+                            ));
+                        }
+                    }
                 }
                 if dep_name == "tokio" {
                     if let Some(rename) = dep.get("rename").and_then(JsonValue::as_str) {
@@ -1078,6 +1103,11 @@ fn check_metadata_dag(metadata: &JsonValue, repo_root: &Path, rules: &[CrateRule
                             violations.push(format!(
                                 "{name} (tier {}) 的 Cargo feature `{feat_name}` 转发开启了禁止的 tokio feature `{forwarded_feat}`（`{entry}`）",
                                 rule.tier
+                            ));
+                        }
+                        if name == "rust-cordis-core" && abi_dep_keys.contains(dep_key) {
+                            violations.push(format!(
+                                "rust-cordis-core (tier 1) 的 Cargo feature `{feat_name}` 禁止转发开启 `rust-cordis-abi` feature `{forwarded_feat}`（`{entry}`）"
                             ));
                         }
                     }
@@ -1616,6 +1646,57 @@ mod tests {
             violations
                 .iter()
                 .any(|v| v.contains("stealth_opt") && v.contains("tk?/full")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn crate_dag_guard_rejects_core_enabling_abi_ffi_feature() {
+        let root = PathBuf::from("/repo");
+        let manifest = |sub: &str| format!("/repo/crates/{sub}/Cargo.toml");
+        let bad_metadata = json!({
+            "packages": [
+                { "name": "rust-cordis-abi", "manifest_path": manifest("abi"), "dependencies": [] },
+                { "name": "rust-cordis-macros", "manifest_path": manifest("macros"), "dependencies": [] },
+                {
+                    "name": "rust-cordis-core",
+                    "manifest_path": manifest("core"),
+                    "dependencies": [
+                        {
+                            "name": "rust-cordis-abi",
+                            "rename": "cordis-abi",
+                            "kind": null,
+                            "uses_default_features": true,
+                            "features": ["ffi"]
+                        }
+                    ],
+                    "features": {
+                        "leak_ffi": ["cordis-abi/ffi"]
+                    }
+                },
+                { "name": "rust-cordis-sdk", "manifest_path": manifest("sdk"), "dependencies": [] },
+                { "name": "rust-cordis-host", "manifest_path": manifest("host"), "dependencies": [] },
+                { "name": "cordis-components", "manifest_path": manifest("components"), "dependencies": [] },
+                { "name": "cordis-cli", "manifest_path": manifest("cli"), "dependencies": [] }
+            ]
+        });
+        let violations = check_metadata_dag(&bad_metadata, &root, CRATE_RULES);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("default-features = false")),
+            "{violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("rust-cordis-abi") && v.contains("ffi")),
+            "{violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("leak_ffi") && v.contains("cordis-abi/ffi")),
             "{violations:?}"
         );
     }

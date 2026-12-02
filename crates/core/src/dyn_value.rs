@@ -171,13 +171,15 @@ pub trait ExternService: Send + Sync + 'static {
     }
     /// 调用一个方法。
     ///
-    /// `caller_meta` 是**调用点**上的合并结果 `d(k) ⊕ ι(k)`（M3，论文 §6.3）：
-    /// 调用者的组件声明（`inject` 里的那条配置）被 context 携带的 intercept 元数据
-    /// 覆盖后的样子；调用点没带任何元数据时为 `None`。
-    /// **内核只传递它，策略留给提供者**——访问控制、审计、按调用方切换行为都在这层之上。
+    /// `ctx` 是本次调用的正交控制面上下文（[`crate::CallContext`]），收敛了：
+    /// - `ctx.caller_meta()`：调用点上的合并元数据 `d(k) ⊕ ι(k)`（M3，论文 §6.3）；
+    /// - `ctx.cancel()`：跨 T1/T2 统一的协作取消令牌（显式取消 / 调用方或提供方卸载 / Future 丢弃）；
+    /// - `ctx.caller()` / `ctx.correlation_id()`：宿主绑定的调用方身份与关联标识。
+    ///
+    /// **内核只传递它，策略留给提供者**——访问控制、审计、取消响应与按调用方切换行为都在这层之上。
     fn call(
         &self,
-        caller_meta: Option<Config>,
+        ctx: crate::CallContext,
         method: String,
         args: Config,
     ) -> BoxFuture<Result<Config>>;
@@ -189,12 +191,12 @@ pub trait ExternService: Send + Sync + 'static {
     /// 跨 ABI 的提供者更是零成本（宿主那边同样只补了一件值）。
     fn call_stream(
         &self,
-        caller_meta: Option<Config>,
+        ctx: crate::CallContext,
         method: String,
         args: Config,
         sink: crate::StreamSink,
     ) -> BoxFuture<Result<()>> {
-        let value = self.call(caller_meta, method, args);
+        let value = self.call(ctx, method, args);
         Box::pin(async move {
             let value = value.await?;
             match sink.push(value) {

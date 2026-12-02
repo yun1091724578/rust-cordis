@@ -1837,18 +1837,23 @@ impl LoaderState {
                 _ => None,
             })
             .map(|record| {
-                let mut inject: Vec<String> = record
+                let plugin_required: Vec<String> = record
                     .plugin
                     .inject()
                     .0
                     .iter()
                     .map(|(name, _)| name.to_string())
                     .collect();
-                if let Some(declared) = &record.inject {
-                    collect_inject_names(declared, &mut inject);
-                }
-                inject.sort();
-                inject.dedup();
+                let plugin_optional = record.plugin.optional_inject();
+                let effective = crate::patch::merge_effective_inject(
+                    &plugin_required,
+                    &plugin_optional,
+                    record.inject.as_ref(),
+                )
+                .unwrap_or_else(|_| {
+                    crate::patch::merge_effective_inject(&plugin_required, &plugin_optional, None)
+                        .expect("无行级 inject 时合并永不失败")
+                });
                 let mut provision = record.plugin.provision();
                 provision.sort();
                 provision.dedup();
@@ -1866,7 +1871,8 @@ impl LoaderState {
                         .map(|fiber| fiber.uid())
                         .unwrap_or(UID_DISPOSED),
                     "sha256": record.sha256.clone().unwrap_or_else(|| "builtin".to_string()),
-                    "inject": inject,
+                    "inject": effective.required,
+                    "optionalInject": effective.optional,
                     "provision": provision,
                     "schema": record.plugin.config_schema(),
                     "volatile": record.volatile.clone().unwrap_or_default(),
@@ -4912,6 +4918,7 @@ impl DiskPluginSource {
             version: manifest.version,
             provides: manifest.provides,
             requires: manifest.requires,
+            optional_requires: manifest.optional_requires,
         }))
     }
 }
