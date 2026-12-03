@@ -1,7 +1,7 @@
 # ADR 0006：公开 API 稳定与 0.2 迁移边界
 
-- **状态**：已接受（0.1 约束）；0.2 暂缓（2026-11-15）
-- **日期**：2026-11-13
+- **状态**：已接受（0.1 约束；2026-12-03 已接入 `cargo-semver-checks` CI 硬门禁，`0.2.0` 将打包宏支持 `CallContext`、载体无关部署层等破坏性升级）
+- **日期**：2026-11-13（2026-12-03 同步 SemVer 门禁与 `0.2.0` 收口计划）
 - **依据**：`docs/api-inventory.md`、`docs/support-contract.md`、`crates/host/tests/embedding_contract.rs`
 
 ## 1. 背景
@@ -23,6 +23,9 @@
   未来加 `#[non_exhaustive]` 会先让测试变红。
 - 公开面以 `cargo xtask inventory --check` 为门禁；新增/删除受控入口必须同步
   `docs/api-inventory.md`。
+- 公开 trait / 类型 / 函数签名的 SemVer 兼容性由 `.github/workflows/ci.yml` 的 `semver` job
+  （`cargo semver-checks check-release`）守卫；`0.1.x` patch 版本禁止破坏性签名变更，
+  需要破坏性升级时必须升至 `0.2.0` 并附带迁移说明。
 
 ## 3. 0.2 评估规则
 
@@ -34,24 +37,16 @@
 4. 只有当真实消费者需要“新增字段不破坏源码”时，才引入 `#[non_exhaustive]` 或 builder，
    并同时提供 0.1 → 0.2 迁移说明。
 
-## 4. 0.2 暂缓决定
+## 4. `0.2.0` 收口条件
 
-2026-11-15 决定：**当前不启动 0.2 breaking 变更**，0.1.x 继续保留字面量构造。
+`0.1.x` patch 版本严格由 CI `cargo-semver-checks` 守卫，不再破坏公有 trait/类型签名。
+待**真实双消费者（`cordis-agent` + 最小模块化服务宿主实证）**验证完毕后，集中在一个 `0.2.0` 窗口打包以下演进：
 
-启动 0.2 的条件（至少一个，且有真实消费者）：
+1. `#[cordis::service]` 宏支持 `CallContext` 与流式签名；
+2. T3 进程载体（`rust-cordis-process`）与载体无关的部署/金丝雀平面整理；
+3. 0.1 遗留公开结构按 §3 规则收口（如 `#[non_exhaustive]` 或 builder）。
 
-1. 外部消费者需要“新增公开字段但不破坏源码”，且构造函数无法满足；
-2. 需要 builder 才能表达的必填/互斥配置组合，且已有两个以上消费者重复痛感；
-3. 某个公开类型的字段语义必须收窄，无法通过新增构造函数兼容。
-
-启动时必须同时提供：
-
-- 0.1 → 0.2 迁移说明；
-- `trybuild`/compile-fail 或等价契约测试；
-- 至少一个真实消费者完成迁移；
-- 发布门禁与回滚说明。
-
-在此之前，不引入 `#[non_exhaustive]`、builder 或 0.2 版本号。
+发布 `0.2.0` 时必须同时提供 `0.1 → 0.2` 迁移说明与回归验证。
 
 ## 5. 不在本 ADR 范围
 
@@ -63,5 +58,6 @@
 
 - `cargo xtask inventory --check` 通过；
 - `cargo xtask docs` 通过；
+- `cargo semver-checks check-release`（`.github/workflows/ci.yml` `semver` job）通过；
 - `embedding_contract` 的公开构造/服务组合测试通过；
 - 0.1 不因 `#[non_exhaustive]` 或 builder 产生静默破坏。

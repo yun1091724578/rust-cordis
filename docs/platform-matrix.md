@@ -36,13 +36,13 @@ CI run 记录，只有本地执行记录。
 | 热重载报告显式区分 Active 与 Pending 并汇总旧实例清理错误 | 通过 | 通过 | 通过 | 通过 | `crates/host/tests/lifecycle_observability.rs` |
 | 提供者先等直接消费者拆完再关资源 | 通过 | 通过 | 通过 | 通过 | `crates/core/tests/lifecycle_races.rs` |
 | 卸载行后宿主拆除时不残留插件对象 | 通过 | 通过 | 通过 | 通过 | `crates/host/tests/loader_release.rs` |
-| 流式失败端到端保留结构化错误类型（含跨 ABI 独立能力协商） | 通过 | 通过 | 通过 | 通过 | `crates/core/tests/stream.rs` / `crates/abi/src/sdk.rs` / `crates/host/tests/abi_stream.rs` / `crates/host/tests/abi_stream_timeout.rs` |
+| 流式失败端到端保留结构化错误类型（含跨 ABI 独立能力协商） | 通过 | 通过 | 通过 | 通过 | `crates/core/tests/stream.rs` / `crates/abi/src/sdk/tests.rs` / `crates/host/tests/abi_stream.rs` / `crates/host/tests/abi_stream_timeout.rs` |
 | 受管后台任务归属 fiber 生命周期（卸载取消并等待、完成摘除、防自锁与释放保序、透传 correlation） | 通过 | 通过 | 通过 | 通过 | `crates/core/tests/spawn_scoped.rs` |
 | 取消后迟到的 `fulfill` 被拒绝 | 通过 | 通过 | 通过 | 通过 | `crates/host/tests/abi_m2c.rs` |
 | 未知 dispatch 的 abort 是可读错误 | 通过 | 通过 | 通过 | 通过 | `crates/host/tests/abi_m2c.rs` |
 | 同一键原地换值不重挂消费者 | 通过 | 通过 | 通过 | 通过 | `crates/components/tests/registry.rs` |
 | ABI 前缀与尺寸判界 | 通过 | 通过 | 通过 | 通过 | `crates/host/tests/abi_matrix.rs` |
-| 跨 ABI 错误能力位与结构化载荷（传输层） | 通过 | 通过 | 通过 | 通过 | `crates/abi/tests/error_format.rs` / `crates/abi/src/sdk.rs` / `crates/host/src/lib.rs` |
+| 跨 ABI 错误能力位与结构化载荷（传输层） | 通过 | 通过 | 通过 | 通过 | `crates/abi/tests/error_format.rs` / `crates/abi/src/sdk/tests.rs` / `crates/host/src/lib.rs` |
 | 配置 schema 在装载前可见（插件自述，不据此验证） | 通过 | 通过 | 通过 | 通过 | `crates/abi/tests/schema.rs` / `crates/macros/src/plugin.rs` / `crates/host/tests/loader_capabilities.rs` / `crates/cli/tests/inspect.rs` |
 | Pending 诊断给出精确缺失键与原因 | 通过 | 通过 | 通过 | 通过 | `crates/core/tests/pending_diagnostics.rs` / `crates/host/tests/loader_cycles.rs` / `crates/cli/tests/status.rs` |
 | loader.report 将下游 Pending 关联到已知失败的上游行 | 通过 | 通过 | 通过 | 通过 | `crates/host/tests/host_policies.rs` |
@@ -52,7 +52,7 @@ CI run 记录，只有本地执行记录。
 | 逐跳归因记录（iface-only，一次调用至多一条） | 通过 | 通过 | 通过 | 通过 | `crates/host/tests/abi_trace_chain.rs` / `crates/host/tests/abi_trace_depth.rs` / `crates/host/tests/abi_trace_pending.rs` / `crates/host/tests/abi_trace_cancel.rs` / `crates/host/tests/abi_trace_scopes.rs` / `crates/host/tests/abi_trace_t1_suspend.rs` / `crates/host/tests/abi_trace_timeouts.rs` / `crates/host/tests/abi_trace_timeout_parent.rs` / `crates/host/tests/abi_trace_protocol.rs` / `crates/host/tests/abi_trace_unload.rs` / `crates/host/tests/abi_trace_panic_async.rs` / `crates/host/tests/abi_trace_panic_status_err.rs` / `crates/host/tests/panic_future_iface_sync.rs` / `crates/host/src/lib.rs` / `crates/core/src/trace_tests.rs` |
 | loader.report capabilities 行带 uid 与内容 sha256 | 通过 | 通过 | 通过 | 通过 | `crates/host/tests/loader_capabilities_identity.rs` |
 | status --json 导出可调用服务的名字、版本与方法名集合 | 通过 | 通过 | 通过 | 通过 | `crates/cli/tests/status.rs` / `crates/cli/tests/source_policy.rs` / `crates/core/tests/services_of.rs` |
-| 插件 panic 被截在 ABI 边界内 | 通过 | 通过 | 通过 | 通过 | `crates/abi/src/sdk.rs` / `crates/abi/tests/invalid_schema_entry.rs` |
+| 插件 panic 被截在 ABI 边界内 | 通过 | 通过 | 通过 | 通过 | `crates/abi/src/sdk/tests.rs` / `crates/abi/tests/invalid_schema_entry.rs` |
 | 重复成功/失败/丢弃 Future/卸载/waterfall/stream/重载后资源计数回到基线 | 通过 | 通过 | 通过 | 通过 | `crates/host/tests/resource_baseline.rs` |
 | 多轮暂存后台账回到基线 | 通过 | 通过 | 通过 | 通过 | `crates/host/tests/staged.rs` |
 | 冻结 ABI v1 真 cdylib × 新宿主 | 通过 | 通过 | 通过 | 通过 | `crates/host/tests/frozen_plugin.rs` |

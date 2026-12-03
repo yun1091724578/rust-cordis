@@ -793,7 +793,7 @@ fn verify_inspect_output(stdout: &str) -> Result<(), String> {
 /// `source_revision` 的约定：`tree:<source.sha256>`。
 ///
 /// seal 没有 git commit 字段，源码树聚合 SHA256 是唯一稳定、可重建的 revision
-/// 标识；它包含未跟踪文件，因此不等同于提交号。格式见 `docs/release-seal.md`。
+/// 标识；它包含未跟踪文件，因此不等同于提交号。
 fn source_revision(source_sha256: &str) -> String {
     format!("tree:{}", source_sha256.to_ascii_lowercase())
 }

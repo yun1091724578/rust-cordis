@@ -4,7 +4,7 @@
 - **日期**：2026-12-02
 - **依据**：`docs/adr/0003-result-and-error-contract.md`、`docs/adr/0004-abi-error-evolution.md`、
   `docs/adr/0005-trust-model-and-plugin-source-boundary.md`、`docs/adr/0006-public-api-stability.md`、
-  `docs/adr/0009-rsi-deployment-substrate.md`、`docs/adr/0011-correlation-id-propagation.md`
+  `docs/adr/0009-rsi-deployment-substrate.md`
 - **决定摘要**：一次性从底座解决 Tier-2 服务编排插件暴露的三类系统性缺口，**不新增 workspace crate、不保留历史债过渡双轨、不改动 `PluginDesc` / `HostApi` 二进制布局**：
   1. **能力与依赖模型平面**：`Plugin::optional_inject()` + `with_optional_inject` + `#[cordis::plugin(optional_inject(...))]`；挂载建表完成后对 `Fiber::add_inject` / `add_optional_inject` 硬封闭；T2 新增只读元数据操作码 `OP_CAPABILITIES = 8`（`handle = 0` 预挂载探测 `optionalInject` 与 `version`）；统一合并内核 `patch::merge_effective_inject`，打通 `Capabilities`、`loader.report().capabilities()`、`cordis inspect`、`cordis status` 与 `MethodAllowList` 权限桥接。
   2. **结构化错误模型平面**：将 `rust-cordis-abi` 拆为默认启用的 `ffi` feature 与零 `unsafe` 纯数据子集（`default-features = false`）；`rust-cordis-core` 仅依赖纯数据子集并直接重导出 `cordis_core::ErrorPayload`（与 `cordis_abi::ErrorPayload` 严格同一 `TypeId`）；新增 `classify_error_code` / `to_error_payload` 沿 `Error::source()` 链提取稳定错误码；`StreamSink` 在故障落地时即刻快照 `fault_code` 避免被消费者 `.take()` 抹除；T1 `TraceSink` 与 `#[cordis::service]`（三档 autoref 专化）端到端无损保留 `ErrorPayload`。

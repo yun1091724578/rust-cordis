@@ -3,8 +3,7 @@
 - **状态**：已接受（2026-11-18；设计决策，保证与证据索引见 `docs/support-contract.md`）
 - **日期**：2026-11-18
 - **依据**：`docs/adr/0005-trust-model-and-plugin-source-boundary.md`（§2.3、§I1）、
-  `docs/adr/0001-second-carrier.md`、`docs/adr/0006-public-api-stability.md`、
-  `docs/adr/0007-version-is-diagnostic-only.md`、`docs/adr/0008-source-admission-scope.md`；
+  `docs/adr/0001-second-carrier.md`、`docs/adr/0006-public-api-stability.md`；
   `crates/core/src/context.rs`、`crates/core/src/store.rs`、
   `crates/host/src/loader.rs`、`crates/host/src/source.rs`、`crates/cli/src/lib.rs`
 - **决定摘要**：本仓**不实现**自我改进/演化循环，而是演化循环的**部署与观测地板**：
@@ -12,6 +11,7 @@
   归因只覆盖 `call_iface`（服务接口调用），不覆盖事件派发；变体身份用
   `capabilities` 行的 `uid` + `sha256`；契约比对在外部做，不扩 CLI 面。
   公开面只按 §4 的表增加，不改 ABI。评估期的多实例隔离不在本仓责任内。
+  - **载体演进补充（2026-12-03）**：部署与观测地板的定位不变（演化循环仍留在外部），但随着 T2 `cdylib` 进入冻结维护期，RSI 的主要演进载体转向 **T3 子进程双版本并行金丝雀 + 可选 IO JSON Schema 边界校验 + 端到端 Trace 归因（含流式结算与变体身份）**。
 
 ---
 

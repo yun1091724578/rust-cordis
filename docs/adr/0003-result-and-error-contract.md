@@ -5,7 +5,7 @@
 - **依据**：`crates/core/src/dyn_value.rs:143`（`ExternService` trait）、`:154`（`call`）、
   `crates/sdk/src/typed/service.rs`（错误字符串化）、
   `crates/host/src/lib.rs`（`DispatchPolicy` 与 `HOST_TIMEOUT`）、
-  `docs/adr/0001-second-carrier.md` §2/§4、`docs/adr/0002-broker.md` D-d、
+  `docs/adr/0001-second-carrier.md` §2/§4、
   `docs/support-contract.md`
 
 ## 决定摘要

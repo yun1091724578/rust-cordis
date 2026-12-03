@@ -82,7 +82,7 @@
 | 旧插件 × 新宿主 | `crates/host/tests/legacy_error.rs::legacy_plugin_error_is_text_and_unknown_not_not_executed` | 真 72B v1 cdylib；`code/category/certainty=unknown`，不是 `not_executed` |
 | 旧插件 × 旧宿主桩 | ——（同一文本解码路径；`call_plugin_detailed(..., error_format=0)` 是**插件**能力位，不是宿主能力位） | **无独立证据**；不能算第二格 |
 | 新插件 × 新宿主 | `crates/host/tests/sdk_detailed_timeout.rs::call_iface_detailed_receives_timeout_payload_from_the_real_host`；`sdk_iface_unload_detailed.rs`；`sdk_provider_error_detailed.rs`；`apply_error_format.rs` | 真宿主 + 真 cdylib / 真 SDK 插件 |
-| 新插件 × 旧宿主桩 | `crates/abi/src/sdk.rs::text_only_host_gets_plain_text`（写侧单测）；`crates/abi/src/sdk.rs::text_host_errors_survive_without_capability`（读侧单测） | **桩**：截断 `HostApi.size` 到 `error_format` 之前；没有真旧宿主进程，也没有真宿主写侧端到端 |
+| 新插件 × 旧宿主桩 | `crates/abi/src/sdk/tests.rs::text_only_host_gets_plain_text`（写侧单测）；`crates/abi/src/sdk/tests.rs::text_host_errors_survive_without_capability`（读侧单测） | **桩**：截断 `HostApi.size` 到 `error_format` 之前；没有真旧宿主进程，也没有真宿主写侧端到端 |
 
 关键格是“旧宿主 + 新插件”：旧宿主把 out blob 当 UTF-8 文本读，对象载荷会
 退化成一段 JSON 文本——**损失结构但不致命**。因此新插件在没有能力位时只发
@@ -174,7 +174,7 @@
   （apply 失败）与
   `crates/host/tests/sdk_callback_error.rs::structured_callback_error_is_readable_through_apply_via`
   （回调失败，`apply_via_with_error_format`）。
-- [x] 宿主 → 插件：`crates/abi/src/sdk.rs::structured_host_errors_are_decoded`
+- [x] 宿主 → 插件：`crates/abi/src/sdk/tests.rs::structured_host_errors_are_decoded`
   与 `text_host_errors_survive_without_capability`；`fail_to` 的两格单测；
   `require_detailed_distinguishes_codes_with_the_same_message` /
   `set_detailed_distinguishes_codes_with_the_same_message`（详细入口）。
