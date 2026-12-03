@@ -176,3 +176,268 @@ async fn service_macro_preserves_error_payload_std_error_boxed_error_and_display
     let _ = Outcome::Ok;
     app.close().await;
 }
+
+type MyCallCtx = cordis::CallContext;
+
+#[cordis::service(
+    name = "ctx_svc",
+    version = 1,
+    trace_native_calls = true,
+    stream_window = 16
+)]
+pub trait CtxSvc {
+    async fn inspect(&self, ctx: cordis::CallContext, tag: String) -> Result<Config, ErrorPayload>;
+    async fn aliased(&self, prefix: String, #[ctx] c: MyCallCtx) -> Result<String, ErrorPayload>;
+    async fn wait_cancel(&self, ctx: cordis::CallContext) -> Result<String, ErrorPayload>;
+    #[stream]
+    async fn chunks(
+        &self,
+        ctx: cordis::CallContext,
+        count: u32,
+        sink: cordis::core::StreamSink,
+    ) -> Result<(), ErrorPayload>;
+    #[stream]
+    async fn single_chunk(&self, sink: cordis::core::StreamSink) -> Result<(), ErrorPayload>;
+}
+
+#[derive(Clone)]
+struct CtxSvcImpl {
+    entered_wait: Arc<tokio::sync::Notify>,
+}
+
+#[cordis::service_impl]
+impl CtxSvc for CtxSvcImpl {
+    async fn inspect(&self, ctx: cordis::CallContext, tag: String) -> Result<Config, ErrorPayload> {
+        Ok(json!({
+            "tag": tag,
+            "meta": ctx.caller_meta().cloned(),
+            "plugin": ctx.caller().plugin,
+            "correlation_id": ctx.correlation_id(),
+            "cancelled": ctx.is_cancelled(),
+        }))
+    }
+
+    async fn aliased(&self, prefix: String, #[ctx] c: MyCallCtx) -> Result<String, ErrorPayload> {
+        let cid = c.correlation_id().unwrap_or("none");
+        Ok(format!("{prefix}:{cid}"))
+    }
+
+    async fn wait_cancel(&self, ctx: cordis::CallContext) -> Result<String, ErrorPayload> {
+        self.entered_wait.notify_one();
+        ctx.cancel().cancelled().await;
+        Err(ErrorPayload::new("aborted in handler").with_code("svc.cancelled"))
+    }
+
+    async fn chunks(
+        &self,
+        ctx: cordis::CallContext,
+        count: u32,
+        sink: cordis::core::StreamSink,
+    ) -> Result<(), ErrorPayload> {
+        if count == 999 {
+            return Err(ErrorPayload::new("bad chunk count").with_code("stream.bad_count"));
+        }
+        for i in 0..count {
+            if ctx.is_cancelled() {
+                sink.fail_error(
+                    ErrorPayload::new("stream cancelled").with_code("stream.cancelled"),
+                );
+                return Ok(());
+            }
+            if !matches!(
+                sink.send(json!({ "idx": i })).await,
+                cordis::core::PushOutcome::Sent
+            ) {
+                return Ok(());
+            }
+        }
+        sink.close();
+        Ok(())
+    }
+
+    async fn single_chunk(&self, sink: cordis::core::StreamSink) -> Result<(), ErrorPayload> {
+        let _ = sink.send(json!({ "ok": true })).await;
+        sink.close();
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn service_macro_supports_call_context_stream_trace_and_window() {
+    let app = App::new();
+    let traces = Arc::new(Mutex::new(Vec::new()));
+    assert!(app.set_trace_sink(Arc::new(TraceCollector(traces.clone()))));
+
+    let entered_wait = Arc::new(tokio::sync::Notify::new());
+    let svc_impl = Arc::new(CtxSvcImpl {
+        entered_wait: entered_wait.clone(),
+    });
+    CtxSvcService::provide(&app.root, svc_impl.clone()).unwrap();
+
+    // 验证 ExternService 元数据：stream_window / trace_native_calls / is_async_stream
+    let adapter = CtxSvcService::adapter(svc_impl);
+    assert_eq!(adapter.stream_window(), 16);
+    assert!(adapter.trace_native_calls());
+    assert!(adapter.is_async_stream());
+
+    // 1. CallContext 透传（caller_meta via intercept、correlation_id、caller().plugin、未取消）
+    let caller_seen = Arc::new(Mutex::new(Config::Null));
+    let caller_seen_slot = caller_seen.clone();
+    let caller_plugin = cordis::core::plugin_fn(
+        "ctx-caller",
+        cordis::core::Inject::of(&["ctx_svc@1"]),
+        move |ctx: Ctx, _cfg| {
+            let slot = caller_seen_slot.clone();
+            Box::pin(async move {
+                let intercepted = ctx
+                    .intercept("ctx_svc@1", json!({ "tier": "vip" }))
+                    .with_correlation("corr-42");
+                let out = intercepted
+                    .call_iface("ctx_svc@1", 1, "inspect", json!(["hello"]))
+                    .await?;
+                *slot.lock().unwrap() = out;
+                Ok(())
+            })
+        },
+    );
+    app.plugin(caller_plugin, Config::Null).await.unwrap();
+    let seen = caller_seen.lock().unwrap().clone();
+    assert_eq!(seen["tag"], "hello");
+    assert_eq!(seen["meta"]["tier"], "vip");
+    assert_eq!(seen["plugin"], "ctx-caller");
+    assert_eq!(seen["correlation_id"], "corr-42");
+    assert_eq!(seen["cancelled"], false);
+
+    // 2. #[ctx] 类型别名 + 非首位置 + JSON 参数元数不含 CallContext（仅 1 个参数）
+    let aliased_ok = app
+        .root
+        .with_correlation("corr-alias")
+        .call_iface("ctx_svc@1", 1, "aliased", json!(["p"]))
+        .await
+        .unwrap();
+    assert_eq!(aliased_ok, json!("p:corr-alias"));
+    let bad_arity = app
+        .root
+        .call_iface("ctx_svc@1", 1, "aliased", json!(["p", "extra"]))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(bad_arity.contains("参数信封长度不符"), "{bad_arity}");
+
+    // 3. CallOptions::with_cancel 取消在飞值调用
+    let token = cordis::core::CancelToken::new();
+    let root_ctx = app.root.clone();
+    let call_token = token.clone();
+    let call_task = tokio::spawn(async move {
+        root_ctx
+            .call_iface_with(
+                "ctx_svc@1",
+                1,
+                "wait_cancel",
+                json!([]),
+                cordis::CallOptions::new().with_cancel(call_token),
+            )
+            .await
+    });
+    entered_wait.notified().await;
+    token.cancel();
+    let cancel_err = call_task.await.unwrap().unwrap_err();
+    assert_eq!(
+        cordis::core::classify_error_code(cancel_err.as_ref(), "fallback"),
+        "svc.cancelled"
+    );
+
+    // 4. #[stream] 流式方法端到端、ErrorPayload 透传、call_iface 拒调、单值方法仍走 length-1 流
+    let mut stream = app
+        .root
+        .with_correlation("corr-stream")
+        .call_iface_stream("ctx_svc@1", 1, "chunks", json!([3]))
+        .unwrap();
+    let mut got = Vec::new();
+    while let Some(chunk) = stream.next().await.unwrap() {
+        got.push(chunk);
+    }
+    assert_eq!(
+        got,
+        vec![json!({"idx": 0}), json!({"idx": 1}), json!({"idx": 2})]
+    );
+
+    let stream_err = match app
+        .root
+        .call_iface_stream("ctx_svc@1", 1, "chunks", json!([999]))
+    {
+        Ok(mut err_stream) => err_stream.next().await.unwrap_err(),
+        Err(err) => err,
+    };
+    assert_eq!(
+        cordis::core::classify_error_code(stream_err.as_ref(), "fallback"),
+        "stream.bad_count"
+    );
+
+    let stream_via_call = app
+        .root
+        .call_iface("ctx_svc@1", 1, "chunks", json!([1]))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        stream_via_call.contains("call_iface_stream"),
+        "{stream_via_call}"
+    );
+
+    let mut single_val_stream = app
+        .root
+        .with_correlation("corr-single")
+        .call_iface_stream("ctx_svc@1", 1, "aliased", json!(["single"]))
+        .unwrap();
+    assert_eq!(
+        single_val_stream.next().await.unwrap(),
+        Some(json!("single:corr-single"))
+    );
+    assert_eq!(single_val_stream.next().await.unwrap(), None);
+
+    let mut second_stream = app
+        .root
+        .call_iface_stream("ctx_svc@1", 1, "single_chunk", json!([]))
+        .unwrap();
+    assert_eq!(
+        second_stream.next().await.unwrap(),
+        Some(json!({ "ok": true }))
+    );
+    assert_eq!(second_stream.next().await.unwrap(), None);
+
+    // 5. T1 typed 直调（CallContext::detached）
+    let typed = CtxSvcService::of(&app.root).unwrap();
+    let typed_out = typed
+        .aliased("typed".to_string(), cordis::CallContext::detached(None))
+        .await
+        .unwrap();
+    assert_eq!(typed_out, "typed:none");
+
+    // 6. TraceSink 记录了原生值调用与流调用及精确 ErrorPayload 错误码
+    {
+        let recorded = traces.lock().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|r| r.name.as_ref() == "ctx_svc@1.inspect" && matches!(r.outcome, Outcome::Ok)),
+            "{recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|r| {
+                r.name.as_ref() == "ctx_svc@1.wait_cancel"
+                    && matches!(&r.outcome, Outcome::Err(code) if code.as_ref() == "svc.cancelled")
+            }),
+            "{recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|r| {
+                r.name.as_ref() == "ctx_svc@1.chunks"
+                    && matches!(&r.outcome, Outcome::Err(code) if code.as_ref() == "stream.bad_count")
+            }),
+            "{recorded:?}"
+        );
+    }
+
+    app.close().await;
+}

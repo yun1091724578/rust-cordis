@@ -1,29 +1,32 @@
 //! `#[cordis::service]` / `#[cordis::service_impl]`（M6，D2）。
 //!
-//! # 脱糖的三件事（D2 的"四个必须先修的缺陷"里前两条）
+//! # 脱糖与控制面透传
 //! 1. `async fn` 不是 `dyn` 兼容的 ⇒ 脱糖成 `fn m<'a>(&'a self, …) -> ServiceFuture<'a, …>`
 //!    （借用盒：`dyn_value.rs` 的 `BoxFuture` 是 `'static` 的，装不下借用 `&self` 的 future）；
 //! 2. `dyn Trait` 要 `Send + Sync` ⇒ **重写 trait 头**，补上这两个超 trait；
-//! 3. `Dyn::new(Arc<dyn T>)` 会得到 `Arc<Arc<dyn T>>` ⇒ 值形态是 `Iface<dyn T>`（内核侧，M6）。
+//! 3. `Dyn::new(Arc<dyn T>)` 会得到 `Arc<Arc<dyn T>>` ⇒ 值形态是 `Iface<dyn T>`（内核侧，M6）；
+//! 4. 支持按值声明 `CallContext`（或 `#[ctx]` 标注别名）、`#[stream]` + `StreamSink`（或 `#[sink]`
+//!    标注别名），以及 `trace_native_calls = true` / `stream_window = N`。
 //!
 //! # 编译期拒绝的事（不静默降级）
-//! 非 `async fn`、接收者不是 `&self`、方法泛型、trait/impl 带泛型参数——一律报错。
+//! 非 `async fn`、接收者不是 `&self`、方法泛型、trait/impl 带泛型参数、`&CallContext`/`&StreamSink`、
+//! 重复 `CallContext`/`StreamSink`、`#[stream]` 与 `StreamSink` 不匹配、`stream_window = 0`——一律报错。
 //! "参数/返回值必须能走 JSON"由生成的适配器在编译期兜住（`DeserializeOwned` / `Serialize`
 //! 的 bound 会在展开处点出类型名）。
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::{
-    spanned::Spanned, FnArg, Ident, ItemImpl, ItemTrait, Meta, Pat, PatType, ReturnType, TraitItem,
-    Type,
+    spanned::Spanned, Attribute, FnArg, Ident, ItemImpl, ItemTrait, Meta, Pat, PatType, ReturnType,
+    TraitItem, Type,
 };
 
 use crate::attr;
 
 pub fn service(args: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     let item: ItemTrait = syn::parse2(item)?;
-    let (name, version) = parse_args(args, &item.ident)?;
-    expand_service(item, name, version)
+    let parsed_args = parse_args(args, &item.ident)?;
+    expand_service(item, parsed_args)
 }
 
 pub fn service_impl(args: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
@@ -33,24 +36,172 @@ pub fn service_impl(args: TokenStream, item: TokenStream) -> syn::Result<TokenSt
 
 // ------------------------------------------------------------------ 参数
 
-fn parse_args(args: TokenStream, ident: &Ident) -> syn::Result<(String, u32)> {
+struct ServiceArgs {
+    name: String,
+    version: u32,
+    trace_native_calls: bool,
+    stream_window: Option<usize>,
+}
+
+fn parse_args(args: TokenStream, ident: &Ident) -> syn::Result<ServiceArgs> {
     let mut name = attr::snake_case(ident);
     let mut version = 1;
+    let mut trace_native_calls = false;
+    let mut stream_window = None;
     for meta in attr::metas(args)? {
         match &meta {
             Meta::NameValue(pair) if pair.path.is_ident("name") => name = attr::string_value(pair)?,
             Meta::NameValue(pair) if pair.path.is_ident("version") => {
                 version = attr::u32_value(pair)?
             }
+            Meta::NameValue(pair) if pair.path.is_ident("trace_native_calls") => {
+                trace_native_calls = attr::bool_value(pair)?
+            }
+            Meta::NameValue(pair) if pair.path.is_ident("stream_window") => {
+                let w = attr::usize_value(pair)?;
+                if w == 0 {
+                    return Err(syn::Error::new_spanned(
+                        pair,
+                        "`stream_window` 必须大于 0",
+                    ));
+                }
+                stream_window = Some(w);
+            }
             other => {
                 return Err(syn::Error::new_spanned(
                     other,
-                    "只认 `name = \"…\"` 与 `version = 1` 两个参数",
+                    "只认 `name = \"…\"`、`version = 1`、`trace_native_calls = true|false` 与 `stream_window = 16` 四个参数",
                 ))
             }
         }
     }
-    Ok((name, version))
+    Ok(ServiceArgs {
+        name,
+        version,
+        trace_native_calls,
+        stream_window,
+    })
+}
+
+// ------------------------------------------------------------------ 类型与参数分类
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParamKind {
+    CallContext,
+    StreamSink,
+    Arg,
+}
+
+#[derive(Clone)]
+struct Param {
+    attrs: Vec<Attribute>,
+    is_mut: bool,
+    ident: Ident,
+    ty: Type,
+    kind: ParamKind,
+}
+
+fn is_known_type_path(ty: &Type, suffixes: &[&[&str]]) -> bool {
+    let Type::Path(type_path) = ty else {
+        return false;
+    };
+    if type_path.qself.is_some() {
+        return false;
+    }
+    let segments: Vec<&syn::PathSegment> = type_path.path.segments.iter().collect();
+    if segments
+        .iter()
+        .any(|seg| !matches!(seg.arguments, syn::PathArguments::None))
+    {
+        return false;
+    }
+    let names: Vec<String> = segments.iter().map(|seg| seg.ident.to_string()).collect();
+    suffixes.iter().any(|expected| {
+        names.len() == expected.len() && names.iter().zip(*expected).all(|(a, b)| a == b)
+    })
+}
+
+fn is_call_context_type(ty: &Type) -> bool {
+    is_known_type_path(
+        ty,
+        &[
+            &["CallContext"],
+            &["core", "CallContext"],
+            &["cordis", "CallContext"],
+            &["cordis", "core", "CallContext"],
+            &["cordis_core", "CallContext"],
+            &["rust_cordis_core", "CallContext"],
+        ],
+    )
+}
+
+fn is_stream_sink_type(ty: &Type) -> bool {
+    is_known_type_path(
+        ty,
+        &[
+            &["StreamSink"],
+            &["core", "StreamSink"],
+            &["cordis", "core", "StreamSink"],
+            &["cordis_core", "StreamSink"],
+            &["rust_cordis_core", "StreamSink"],
+        ],
+    )
+}
+
+fn strip_method_stream_attr(attrs: &[Attribute]) -> syn::Result<(bool, Vec<Attribute>)> {
+    let mut is_stream = false;
+    let mut kept = Vec::with_capacity(attrs.len());
+    for a in attrs {
+        if a.path().is_ident("stream") {
+            if !matches!(a.meta, Meta::Path(_)) {
+                return Err(syn::Error::new_spanned(
+                    a,
+                    "`#[stream]` 不接受参数（请直接写 `#[stream]`）",
+                ));
+            }
+            if is_stream {
+                return Err(syn::Error::new_spanned(a, "重复的 `#[stream]` 属性"));
+            }
+            is_stream = true;
+        } else {
+            kept.push(a.clone());
+        }
+    }
+    Ok((is_stream, kept))
+}
+
+fn strip_param_helper_attrs(attrs: &[Attribute]) -> syn::Result<(bool, bool, Vec<Attribute>)> {
+    let mut has_ctx = false;
+    let mut has_sink = false;
+    let mut kept = Vec::with_capacity(attrs.len());
+    for a in attrs {
+        if a.path().is_ident("ctx") {
+            if !matches!(a.meta, Meta::Path(_)) {
+                return Err(syn::Error::new_spanned(a, "`#[ctx]` 不接受参数"));
+            }
+            if has_ctx {
+                return Err(syn::Error::new_spanned(a, "重复的 `#[ctx]` 属性"));
+            }
+            has_ctx = true;
+        } else if a.path().is_ident("sink") {
+            if !matches!(a.meta, Meta::Path(_)) {
+                return Err(syn::Error::new_spanned(a, "`#[sink]` 不接受参数"));
+            }
+            if has_sink {
+                return Err(syn::Error::new_spanned(a, "重复的 `#[sink]` 属性"));
+            }
+            has_sink = true;
+        } else {
+            kept.push(a.clone());
+        }
+    }
+    if has_ctx && has_sink {
+        return Err(syn::Error::new_spanned(
+            &attrs[0],
+            "同一个参数不能同时标注 `#[ctx]` 与 `#[sink]`",
+        ));
+    }
+    Ok((has_ctx, has_sink, kept))
 }
 
 // ------------------------------------------------------------------ 方法
@@ -58,16 +209,20 @@ fn parse_args(args: TokenStream, ident: &Ident) -> syn::Result<(String, u32)> {
 /// 一个服务方法的声明面（trait 侧与 impl 侧共用同一套规则）。
 #[derive(Clone)]
 struct Method {
-    attrs: Vec<syn::Attribute>,
+    attrs: Vec<Attribute>,
+    is_stream: bool,
     ident: Ident,
-    /// `(is_mut, 参数名, 参数类型)`，按声明顺序。
-    args: Vec<(bool, Ident, Type)>,
+    params: Vec<Param>,
     /// 返回类型**原样**（`Result<T, E>`）。
     output: Type,
 }
 
 impl Method {
-    fn parse(sig: &syn::Signature) -> syn::Result<Method> {
+    fn parse(
+        fn_attrs: &[Attribute],
+        sig: &syn::Signature,
+        validate_service_rules: bool,
+    ) -> syn::Result<Method> {
         let span = sig.span();
         if sig.asyncness.is_none() {
             return Err(syn::Error::new(
@@ -84,6 +239,8 @@ impl Method {
                 "服务方法不能有泛型参数或 where 子句（trait 必须 object-safe）",
             ));
         }
+        let (is_stream, attrs) = strip_method_stream_attr(fn_attrs)?;
+
         let mut inputs = sig.inputs.iter();
         match inputs.next() {
             Some(FnArg::Receiver(receiver)) => {
@@ -107,9 +264,18 @@ impl Method {
                 ))
             }
         }
-        let mut args = Vec::new();
+
+        let mut params = Vec::new();
+        let mut ctx_count = 0usize;
+        let mut sink_count = 0usize;
         for input in inputs {
-            let FnArg::Typed(PatType { pat, ty, .. }) = input else {
+            let FnArg::Typed(PatType {
+                attrs: pat_attrs,
+                pat,
+                ty,
+                ..
+            }) = input
+            else {
                 return Err(syn::Error::new_spanned(
                     input,
                     "服务方法只能有一个 `&self` 接收者",
@@ -127,12 +293,82 @@ impl Method {
                     "服务方法的参数不能使用 `ref` 或 `@` 子模式",
                 ));
             }
-            args.push((
-                pattern.mutability.is_some(),
-                pattern.ident.clone(),
-                (**ty).clone(),
-            ));
+
+            let (has_ctx, has_sink, kept_param_attrs) = strip_param_helper_attrs(pat_attrs)?;
+
+            if let Type::Reference(r) = &**ty {
+                if has_ctx || is_call_context_type(&r.elem) {
+                    return Err(syn::Error::new_spanned(
+                        ty,
+                        "`CallContext` 必须按值传递（请写 `ctx: CallContext`，不要写 `&CallContext`）",
+                    ));
+                }
+                if has_sink || is_stream_sink_type(&r.elem) {
+                    return Err(syn::Error::new_spanned(
+                        ty,
+                        "`StreamSink` 必须按值传递（请写 `sink: StreamSink`，不要写 `&StreamSink`）",
+                    ));
+                }
+            }
+
+            let kind = if has_ctx || is_call_context_type(ty) {
+                ctx_count += 1;
+                ParamKind::CallContext
+            } else if has_sink || is_stream_sink_type(ty) {
+                sink_count += 1;
+                ParamKind::StreamSink
+            } else {
+                ParamKind::Arg
+            };
+
+            params.push(Param {
+                attrs: kept_param_attrs,
+                is_mut: pattern.mutability.is_some(),
+                ident: pattern.ident.clone(),
+                ty: (**ty).clone(),
+                kind,
+            });
         }
+
+        if validate_service_rules {
+            if ctx_count > 1 {
+                return Err(syn::Error::new(
+                    span,
+                    format!(
+                        "服务方法 `{}` 至多只能声明一个 `CallContext` 参数",
+                        sig.ident
+                    ),
+                ));
+            }
+            if sink_count > 1 {
+                return Err(syn::Error::new(
+                    span,
+                    format!(
+                        "服务方法 `{}` 至多只能声明一个 `StreamSink` 参数",
+                        sig.ident
+                    ),
+                ));
+            }
+            if is_stream && sink_count != 1 {
+                return Err(syn::Error::new(
+                    span,
+                    format!(
+                        "`#[stream]` 方法 `{}` 必须声明恰好一个 `StreamSink` 参数（或用 `#[sink]` 标注类型别名）",
+                        sig.ident
+                    ),
+                ));
+            }
+            if !is_stream && sink_count > 0 {
+                return Err(syn::Error::new(
+                    span,
+                    format!(
+                        "服务方法 `{}` 声明了 `StreamSink` 参数，请在方法上标注 `#[stream]`",
+                        sig.ident
+                    ),
+                ));
+            }
+        }
+
         let ReturnType::Type(_, output) = &sig.output else {
             return Err(syn::Error::new(
                 span,
@@ -143,9 +379,10 @@ impl Method {
             ));
         };
         Ok(Method {
-            attrs: Vec::new(),
+            attrs,
+            is_stream,
             ident: sig.ident.clone(),
-            args,
+            params,
             output: (**output).clone(),
         })
     }
@@ -154,27 +391,91 @@ impl Method {
     fn signature(&self, allow_mut: bool) -> TokenStream {
         let Method {
             ident,
-            args,
+            params,
             output,
             ..
         } = self;
-        let params = args.iter().map(|(is_mut, name, ty)| {
-            if allow_mut && *is_mut {
-                quote!(mut #name: #ty)
+        let rendered_params = params.iter().map(|p| {
+            let param_attrs = &p.attrs;
+            let name = &p.ident;
+            let ty = &p.ty;
+            if allow_mut && p.is_mut {
+                quote!(#(#param_attrs)* mut #name: #ty)
             } else {
-                quote!(#name: #ty)
+                quote!(#(#param_attrs)* #name: #ty)
             }
         });
         quote! {
-            fn #ident<'async_trait>(&'async_trait self, #(#params),*)
+            fn #ident<'async_trait>(&'async_trait self, #(#rendered_params),*)
                 -> ::cordis::core::ServiceFuture<'async_trait, #output>
         }
     }
 }
 
+fn convert_service_error_expr(companion: &Ident) -> TokenStream {
+    quote! {
+        {
+            use ::cordis::typed::service::{
+                ErrorAdapter, IntoServiceDisplayError, IntoServiceErrorPayload,
+                IntoServiceStdError,
+            };
+            // 三档 autoref 专化均采用 `&self`，接收者依次为 `&&&A`（ErrorPayload / Error）、
+            // `&&A`（std::error::Error）、`&A`（Display），因此调用端必须从 `&&&` 起步逐层解引用。
+            (&&&ErrorAdapter::new(err))
+                .convert_service_error(#companion::NAME, method.as_str())
+        }
+    }
+}
+
+fn build_open_and_takes(
+    companion: &Ident,
+    method: &Method,
+) -> (TokenStream, Vec<TokenStream>, Vec<TokenStream>) {
+    let json_args: Vec<&Param> = method
+        .params
+        .iter()
+        .filter(|p| p.kind == ParamKind::Arg)
+        .collect();
+    let arity = json_args.len();
+    let open = if arity == 0 {
+        // 零参数方法不开游标：免得生成一个没用的绑定（也会招来 unused 警告）。
+        quote!(::cordis::typed::service::open(#companion::NAME, method.as_str(), args, 0)?;)
+    } else {
+        quote!(let mut envelope = ::cordis::typed::service::open(#companion::NAME, method.as_str(), args, #arity)?;)
+    };
+    let takes: Vec<TokenStream> = json_args
+        .iter()
+        .enumerate()
+        .map(|(index, param)| {
+            let bind = format_ident!("a{index}");
+            let arg_type = &param.ty;
+            let raw_name = param.ident.to_string();
+            let arg_name = raw_name.strip_prefix("r#").unwrap_or(&raw_name);
+            quote!(let #bind: #arg_type = envelope.take::<#arg_type>(#arg_name)?;)
+        })
+        .collect();
+
+    let mut next_arg_idx = 0usize;
+    let call_args: Vec<TokenStream> = method
+        .params
+        .iter()
+        .map(|param| match param.kind {
+            ParamKind::CallContext => quote!(call_ctx),
+            ParamKind::StreamSink => quote!(sink),
+            ParamKind::Arg => {
+                let bind = format_ident!("a{next_arg_idx}");
+                next_arg_idx += 1;
+                quote!(#bind)
+            }
+        })
+        .collect();
+
+    (open, takes, call_args)
+}
+
 // ------------------------------------------------------------------ trait 侧
 
-fn expand_service(item: ItemTrait, name: String, version: u32) -> syn::Result<TokenStream> {
+fn expand_service(item: ItemTrait, service_args: ServiceArgs) -> syn::Result<TokenStream> {
     if item.unsafety.is_some() {
         return Err(syn::Error::new_spanned(
             item.unsafety,
@@ -190,6 +491,8 @@ fn expand_service(item: ItemTrait, name: String, version: u32) -> syn::Result<To
     let trait_ident = item.ident.clone();
     let companion = format_ident!("{}Service", trait_ident);
     let adapter = format_ident!("{}JsonAdapter", trait_ident);
+    let name = service_args.name;
+    let version = service_args.version;
     let key = format!("{name}@{version}");
     let vis = item.vis.clone();
 
@@ -198,8 +501,7 @@ fn expand_service(item: ItemTrait, name: String, version: u32) -> syn::Result<To
     for entry in &item.items {
         match entry {
             TraitItem::Fn(function) => {
-                let mut method = Method::parse(&function.sig)?;
-                method.attrs = function.attrs.clone();
+                let method = Method::parse(&function.attrs, &function.sig, true)?;
                 let attrs = &method.attrs;
                 emitted.push(match &function.default {
                     // trait 里的默认实现同样脱糖：否则默认方法借不到 `&self`。
@@ -260,6 +562,7 @@ fn expand_service(item: ItemTrait, name: String, version: u32) -> syn::Result<To
         })
         .collect();
 
+    let err_convert = convert_service_error_expr(&companion);
     let arms = methods.iter().map(|method| {
         let raw_name = method.ident.to_string();
         let method_name = raw_name.strip_prefix("r#").unwrap_or(&raw_name);
@@ -268,43 +571,29 @@ fn expand_service(item: ItemTrait, name: String, version: u32) -> syn::Result<To
             .iter()
             .filter(|a| a.path().is_ident("cfg"))
             .collect();
-        let arity = method.args.len();
-        let open = if arity == 0 {
-            // 零参数方法不开游标：免得生成一个没用的绑定（也会招来 unused 警告）。
-            quote!(::cordis::typed::service::open(#companion::NAME, method.as_str(), args, 0)?;)
+        if method.is_stream {
+            quote! {
+                #(#cfgs)*
+                #method_name => {
+                    ::core::result::Result::Err(::cordis::typed::service::stream_only_method(
+                        #companion::NAME,
+                        method.as_str(),
+                    ))
+                }
+            }
         } else {
-            quote!(let mut envelope = ::cordis::typed::service::open(#companion::NAME, method.as_str(), args, #arity)?;)
-        };
-        let takes = method
-            .args
-            .iter()
-            .enumerate()
-            .map(|(index, (_, arg_ident, arg_type))| {
-                let bind = format_ident!("a{index}");
-                let raw_name = arg_ident.to_string();
-                let arg_name = raw_name.strip_prefix("r#").unwrap_or(&raw_name);
-                quote!(let #bind: #arg_type = envelope.take::<#arg_type>(#arg_name)?;)
-            });
-        let binds: Vec<Ident> = (0..arity).map(|index| format_ident!("a{index}")).collect();
-        let call = &method.ident;
-        quote! {
-            #(#cfgs)*
-            #method_name => {
-                #open
-                #(#takes)*
-                let value = inner.#call(#(#binds),*)
-                    .await
-                    .map_err(|err| {
-                        use ::cordis::typed::service::{
-                            ErrorAdapter, IntoServiceDisplayError, IntoServiceErrorPayload,
-                            IntoServiceStdError,
-                        };
-                        // 三档 autoref 专化均采用 `&self`，接收者依次为 `&&&A`（ErrorPayload / Error）、
-                        // `&&A`（std::error::Error）、`&A`（Display），因此调用端必须从 `&&&` 起步逐层解引用。
-                        (&&&ErrorAdapter::new(err))
-                            .convert_service_error(#companion::NAME, method.as_str())
-                    })?;
-                ::cordis::typed::service::reply(#companion::NAME, method.as_str(), value)
+            let (open, takes, call_args) = build_open_and_takes(&companion, method);
+            let call = &method.ident;
+            quote! {
+                #(#cfgs)*
+                #method_name => {
+                    #open
+                    #(#takes)*
+                    let value = inner.#call(#(#call_args),*)
+                        .await
+                        .map_err(|err| #err_convert)?;
+                    ::cordis::typed::service::reply(#companion::NAME, method.as_str(), value)
+                }
             }
         }
     });
@@ -331,6 +620,87 @@ fn expand_service(item: ItemTrait, name: String, version: u32) -> syn::Result<To
                 _ => false,
             }
         }
+    };
+
+    let stream_window_method = service_args.stream_window.map(|w| {
+        quote! {
+            fn stream_window(&self) -> usize {
+                #w
+            }
+        }
+    });
+    let trace_native_method = if service_args.trace_native_calls {
+        Some(quote! {
+            fn trace_native_calls(&self) -> bool {
+                true
+            }
+        })
+    } else {
+        None
+    };
+
+    let stream_methods_impl = if methods.iter().any(|m| m.is_stream) {
+        let stream_cfg_flags = methods.iter().filter(|m| m.is_stream).map(|method| {
+            let cfgs: Vec<_> = method
+                .attrs
+                .iter()
+                .filter(|a| a.path().is_ident("cfg"))
+                .collect();
+            quote! {
+                #(#cfgs)*
+                ()
+            }
+        });
+        let stream_arms = methods.iter().filter(|m| m.is_stream).map(|method| {
+            let raw_name = method.ident.to_string();
+            let method_name = raw_name.strip_prefix("r#").unwrap_or(&raw_name);
+            let cfgs: Vec<_> = method
+                .attrs
+                .iter()
+                .filter(|a| a.path().is_ident("cfg"))
+                .collect();
+            let (open, takes, call_args) = build_open_and_takes(&companion, method);
+            let call = &method.ident;
+            quote! {
+                #(#cfgs)*
+                #method_name => {
+                    let inner = self.inner.clone();
+                    ::std::boxed::Box::pin(async move {
+                        let _ = &call_ctx;
+                        #open
+                        #(#takes)*
+                        let (): () = inner.#call(#(#call_args),*)
+                            .await
+                            .map_err(|err| #err_convert)?;
+                        ::core::result::Result::Ok(())
+                    })
+                }
+            }
+        });
+        Some(quote! {
+            fn is_async_stream(&self) -> bool {
+                let flags: &[()] = &[#(#stream_cfg_flags),*];
+                !flags.is_empty()
+            }
+
+            fn call_stream(
+                &self,
+                call_ctx: ::cordis::core::CallContext,
+                method: ::std::string::String,
+                args: ::cordis::core::Config,
+                sink: ::cordis::core::StreamSink,
+            ) -> ::cordis::core::BoxFuture<::cordis::core::Result<()>> {
+                match method.as_str() {
+                    #(#stream_arms)*
+                    _ => ::cordis::typed::service::deliver_single_value_stream(
+                        self.call(call_ctx, method, args),
+                        sink,
+                    ),
+                }
+            }
+        })
+    } else {
+        None
     };
 
     Ok(quote! {
@@ -385,9 +755,8 @@ fn expand_service(item: ItemTrait, name: String, version: u32) -> syn::Result<To
         /// typed 服务的 JSON 面（由 `#[cordis::service]` 生成）。
         ///
         /// 与 typed 面持有**同一个** `Arc`：两条通道打到同一份实现。
-        /// `caller_meta`（M3 的提供者侧元数据 `d(…) ⊕ ι(…)`）在这里没有落点——typed 方法的
-        /// 签名里没有它的位置。需要按调用方切换策略的提供者应当手写 `ExternService`，
-        /// 或在调用侧用 `Ctx::intercept_ctx` 携带配置。
+        /// 支持按值声明 `CallContext`（或 `#[ctx]` 标注别名）、`#[stream]` + `StreamSink`
+        /// （或 `#[sink]` 标注别名），以及 `trace_native_calls = true` / `stream_window = N`。
         struct #adapter {
             inner: ::std::sync::Arc<dyn #trait_ident>,
         }
@@ -410,14 +779,19 @@ fn expand_service(item: ItemTrait, name: String, version: u32) -> syn::Result<To
                 #has_method_body
             }
 
+            #stream_window_method
+
+            #trace_native_method
+
             fn call(
                 &self,
-                _call_ctx: ::cordis::core::CallContext,
+                call_ctx: ::cordis::core::CallContext,
                 method: ::std::string::String,
                 args: ::cordis::core::Config,
             ) -> ::cordis::core::BoxFuture<::cordis::core::Result<::cordis::core::Config>> {
                 let inner = self.inner.clone();
                 ::std::boxed::Box::pin(async move {
+                    let _ = &call_ctx;
                     match method.as_str() {
                         #(#arms)*
                         other => ::core::result::Result::Err(::cordis::typed::service::unknown_method(
@@ -428,6 +802,8 @@ fn expand_service(item: ItemTrait, name: String, version: u32) -> syn::Result<To
                     }
                 })
             }
+
+            #stream_methods_impl
         }
     })
 }
@@ -459,9 +835,9 @@ fn expand_impl(item: ItemImpl) -> syn::Result<TokenStream> {
     for entry in &item.items {
         match entry {
             syn::ImplItem::Fn(function) => {
-                let method = Method::parse(&function.sig)?;
+                let method = Method::parse(&function.attrs, &function.sig, false)?;
                 let signature = method.signature(true);
-                let docs = &function.attrs;
+                let docs = &method.attrs;
                 let block = &function.block;
                 emitted.push(quote! {
                     #(#docs)*
@@ -479,4 +855,89 @@ fn expand_impl(item: ItemImpl) -> syn::Result<TokenStream> {
             #(#emitted)*
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quote::quote;
+
+    #[test]
+    fn rejects_borrowed_call_context() {
+        let err = service(
+            quote!(name = "bad", version = 1),
+            quote! {
+                pub trait Bad {
+                    async fn m(&self, ctx: &CallContext) -> Result<String, String>;
+                }
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("CallContext") && err.contains("按值传递"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_call_context() {
+        let err = service(
+            quote!(name = "bad", version = 1),
+            quote! {
+                pub trait Bad {
+                    async fn m(&self, a: CallContext, #[ctx] b: MyCtx) -> Result<String, String>;
+                }
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("至多只能声明一个 `CallContext`"), "{err}");
+    }
+
+    #[test]
+    fn rejects_stream_sink_without_stream_attr() {
+        let err = service(
+            quote!(name = "bad", version = 1),
+            quote! {
+                pub trait Bad {
+                    async fn m(&self, sink: StreamSink) -> Result<(), String>;
+                }
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("#[stream]"), "{err}");
+    }
+
+    #[test]
+    fn rejects_stream_attr_without_stream_sink() {
+        let err = service(
+            quote!(name = "bad", version = 1),
+            quote! {
+                pub trait Bad {
+                    #[stream]
+                    async fn m(&self, n: u32) -> Result<(), String>;
+                }
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("StreamSink"), "{err}");
+    }
+
+    #[test]
+    fn rejects_zero_stream_window() {
+        let err = service(
+            quote!(name = "bad", version = 1, stream_window = 0),
+            quote! {
+                pub trait Bad {
+                    async fn m(&self) -> Result<String, String>;
+                }
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("stream_window") && err.contains("0"), "{err}");
+    }
 }

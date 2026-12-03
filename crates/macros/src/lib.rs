@@ -55,6 +55,8 @@ fn finish(result: syn::Result<proc_macro2::TokenStream>) -> TokenStream {
 /// - 方法必须是 `async fn`、接收者必须是 `&self`、不能有泛型/`impl Trait` 参数（否则不是
 ///   object-safe 的服务接口）——违反时**编译期报错**，不静默降级；
 /// - 参数与返回值必须能走 JSON（`Serialize` / `DeserializeOwned`）：typed 面只在 T1 类型安全；
+///   支持按值声明 `CallContext`（或 `#[ctx]` 标注别名）、`#[stream]` + `StreamSink`（或 `#[sink]`
+///   标注别名），以及 `trace_native_calls = true` / `stream_window = N`；
 /// - 事件与服务的名字**照字面用**，宏不加任何前缀。
 #[proc_macro_attribute]
 pub fn service(args: TokenStream, input: TokenStream) -> TokenStream {

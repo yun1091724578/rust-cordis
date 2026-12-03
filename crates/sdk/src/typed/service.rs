@@ -199,6 +199,35 @@ pub fn unknown_method(service: &str, method: &str, known: &[&str]) -> Error {
     format!("service \"{service}\" 没有方法 \"{method}\"；可用方法: {known:?}").into()
 }
 
+/// 流式方法被 `call_iface`（单值调用）调用时明确报错。
+pub fn stream_only_method(service: &str, method: &str) -> Error {
+    message(
+        service,
+        method,
+        "流式方法必须通过 call_iface_stream 调用".to_string(),
+    )
+}
+
+/// 将单值 `call` 返回值包装为“长度 1 的流”（供 `#[cordis::service]` 生成的 `call_stream` 回退分支复用）。
+pub fn deliver_single_value_stream(
+    value: cordis_core::BoxFuture<cordis_core::Result<Config>>,
+    sink: cordis_core::StreamSink,
+) -> cordis_core::BoxFuture<cordis_core::Result<()>> {
+    Box::pin(async move {
+        let value = value.await?;
+        match sink.push(value) {
+            cordis_core::PushOutcome::Sent => {
+                sink.close();
+                Ok(())
+            }
+            _ => Err(Box::new(cordis_core::StreamError::new(
+                cordis_core::StreamErrorKind::ClosedBeforeDelivery,
+                "流在提供者的返回值送达之前就结束了",
+            )) as Error),
+        }
+    })
+}
+
 fn message(service: &str, method: &str, detail: String) -> Error {
     format!("service \"{service}\" 的方法 \"{method}\"：{detail}").into()
 }

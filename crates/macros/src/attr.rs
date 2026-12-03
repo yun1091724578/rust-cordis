@@ -48,9 +48,9 @@ pub fn entry(expr: &Expr) -> syn::Result<TokenStream> {
 
 /// 解析一串逗号分隔的条目（`inject(a, "b@1")` 的括号里那一段）。
 pub fn entries(tokens: TokenStream) -> syn::Result<Vec<TokenStream>> {
-    let list = syn::parse::Parser::parse(
+    let list = syn::parse::Parser::parse2(
         syn::punctuated::Punctuated::<Expr, Token![,]>::parse_terminated,
-        tokens.into(),
+        tokens,
     )?;
     list.iter().map(entry).collect()
 }
@@ -77,6 +77,31 @@ pub fn u32_value(meta: &syn::MetaNameValue) -> syn::Result<u32> {
             other,
             "这里需要整数（接口的 major 版本）",
         )),
+    }
+}
+
+/// 取一个布尔参数（`trace_native_calls = true`）。
+pub fn bool_value(meta: &syn::MetaNameValue) -> syn::Result<bool> {
+    match &meta.value {
+        Expr::Lit(ExprLit {
+            lit: Lit::Bool(flag),
+            ..
+        }) => Ok(flag.value()),
+        other => Err(syn::Error::new_spanned(
+            other,
+            "这里需要布尔字面量（true/false）",
+        )),
+    }
+}
+
+/// 取一个非负整数参数（`stream_window = 16`）。
+pub fn usize_value(meta: &syn::MetaNameValue) -> syn::Result<usize> {
+    match &meta.value {
+        Expr::Lit(ExprLit {
+            lit: Lit::Int(number),
+            ..
+        }) => number.base10_parse::<usize>(),
+        other => Err(syn::Error::new_spanned(other, "这里需要正整数（`usize`）")),
     }
 }
 
@@ -124,9 +149,9 @@ pub fn screaming_snake(ident: &Ident) -> Ident {
 
 /// 解析 `#[…(a, b, name = "x")]` 形式的一整串参数。
 pub fn metas(args: TokenStream) -> syn::Result<Vec<Meta>> {
-    let list = syn::parse::Parser::parse(
+    let list = syn::parse::Parser::parse2(
         syn::punctuated::Punctuated::<Meta, Token![,]>::parse_terminated,
-        args.into(),
+        args,
     )?;
     Ok(list.into_iter().collect())
 }
