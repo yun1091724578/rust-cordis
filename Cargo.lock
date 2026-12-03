@@ -443,6 +443,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rust-cordis-process"
+version = "0.1.10"
+dependencies = [
+ "rust-cordis-core",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "rust-cordis-sdk"
 version = "0.1.10"
 dependencies = [

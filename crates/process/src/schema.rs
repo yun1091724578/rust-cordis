@@ -1,0 +1,207 @@
+//! Zero-dependency lightweight JSON Schema subset validator for optional service / T3 IO gates.
+
+use serde_json::Value;
+
+const MAX_SCHEMA_DEPTH: usize = 64;
+
+/// Optional input/output JSON Schema pair attached to a single service method.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MethodIoSchema {
+    pub input: Option<Value>,
+    pub output: Option<Value>,
+}
+
+impl MethodIoSchema {
+    pub fn input_only(schema: Value) -> Self {
+        Self {
+            input: Some(schema),
+            output: None,
+        }
+    }
+
+    pub fn output_only(schema: Value) -> Self {
+        Self {
+            input: None,
+            output: Some(schema),
+        }
+    }
+
+    pub fn both(input: Value, output: Value) -> Self {
+        Self {
+            input: Some(input),
+            output: Some(output),
+        }
+    }
+}
+
+/// Validate `instance` against a lightweight JSON Schema subset (`type`, `required`, `properties`,
+/// `additionalProperties`, `items`, `enum`, `minLength`, `maxLength`, `minimum`, `maximum`).
+pub fn validate_json_schema(schema: &Value, instance: &Value) -> std::result::Result<(), String> {
+    validate_at(schema, instance, "$", 0)
+}
+
+fn validate_at(
+    schema: &Value,
+    instance: &Value,
+    path: &str,
+    depth: usize,
+) -> std::result::Result<(), String> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return Err(format!(
+            "{path}: JSON schema recursion depth exceeded {MAX_SCHEMA_DEPTH}"
+        ));
+    }
+    let Some(obj) = schema.as_object() else {
+        return match schema {
+            Value::Bool(true) => Ok(()),
+            Value::Bool(false) => Err(format!("{path}: schema is `false` (all values rejected)")),
+            _ => Err(format!("{path}: schema must be an object or boolean")),
+        };
+    };
+
+    if let Some(expected_type) = obj.get("type") {
+        check_type(expected_type, instance, path)?;
+    }
+
+    if let Some(allowed_values) = obj.get("enum").and_then(Value::as_array) {
+        if !allowed_values.iter().any(|cand| cand == instance) {
+            return Err(format!("{path}: value is not in `enum`"));
+        }
+    }
+
+    match instance {
+        Value::String(s) => {
+            let char_len = s.chars().count();
+            if let Some(min) = obj.get("minLength").and_then(Value::as_u64) {
+                if (char_len as u64) < min {
+                    return Err(format!(
+                        "{path}: string length {char_len} is less than minLength {min}"
+                    ));
+                }
+            }
+            if let Some(max) = obj.get("maxLength").and_then(Value::as_u64) {
+                if (char_len as u64) > max {
+                    return Err(format!(
+                        "{path}: string length {char_len} exceeds maxLength {max}"
+                    ));
+                }
+            }
+        }
+        Value::Number(num) => {
+            if let Some(val) = num.as_f64() {
+                if let Some(min) = obj.get("minimum").and_then(Value::as_f64) {
+                    if val < min {
+                        return Err(format!("{path}: number {val} is less than minimum {min}"));
+                    }
+                }
+                if let Some(max) = obj.get("maximum").and_then(Value::as_f64) {
+                    if val > max {
+                        return Err(format!("{path}: number {val} exceeds maximum {max}"));
+                    }
+                }
+            }
+        }
+        Value::Array(arr) => {
+            if let Some(item_schema) = obj.get("items") {
+                for (idx, item) in arr.iter().enumerate() {
+                    let child_path = format!("{path}[{idx}]");
+                    validate_at(item_schema, item, &child_path, depth + 1)?;
+                }
+            }
+        }
+        Value::Object(map) => {
+            if let Some(req) = obj.get("required").and_then(Value::as_array) {
+                for key_val in req {
+                    if let Some(key) = key_val.as_str() {
+                        if !map.contains_key(key) {
+                            return Err(format!("{path}: missing required property `{key}`"));
+                        }
+                    }
+                }
+            }
+            let props = obj.get("properties").and_then(Value::as_object);
+            let addl = obj.get("additionalProperties");
+            for (k, v) in map {
+                let child_path = format!("{path}.{k}");
+                if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                    validate_at(prop_schema, v, &child_path, depth + 1)?;
+                } else if let Some(addl_schema) = addl {
+                    match addl_schema {
+                        Value::Bool(true) => {}
+                        Value::Bool(false) => {
+                            return Err(format!("{path}: unexpected additional property `{k}`"));
+                        }
+                        other => validate_at(other, v, &child_path, depth + 1)?,
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+fn check_type(expected: &Value, instance: &Value, path: &str) -> std::result::Result<(), String> {
+    let matches_one = |ty: &str| -> bool {
+        match ty {
+            "null" => instance.is_null(),
+            "boolean" => instance.is_boolean(),
+            "integer" => instance.as_i64().is_some() || instance.as_u64().is_some(),
+            "number" => instance.is_number(),
+            "string" => instance.is_string(),
+            "array" => instance.is_array(),
+            "object" => instance.is_object(),
+            _ => false,
+        }
+    };
+    match expected {
+        Value::String(s) => {
+            if matches_one(s) {
+                Ok(())
+            } else {
+                Err(format!("{path}: expected type `{s}`"))
+            }
+        }
+        Value::Array(list) => {
+            let ok = list.iter().filter_map(Value::as_str).any(matches_one);
+            if ok {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{path}: value did not match any expected type in {expected}"
+                ))
+            }
+        }
+        _ => Err(format!("{path}: schema `type` must be a string or array")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_json_schema;
+    use serde_json::json;
+
+    #[test]
+    fn validates_objects_arrays_types_and_bounds() {
+        let schema = json!({
+            "type": "object",
+            "required": ["a", "b"],
+            "additionalProperties": false,
+            "properties": {
+                "a": { "type": "integer", "minimum": 0 },
+                "b": { "type": "integer" },
+                "tags": {
+                    "type": "array",
+                    "items": { "type": "string", "minLength": 1 }
+                }
+            }
+        });
+        assert!(validate_json_schema(&schema, &json!({"a": 1, "b": -2})).is_ok());
+        assert!(validate_json_schema(&schema, &json!({"a": 1, "b": 2, "tags": ["ok"]})).is_ok());
+        assert!(validate_json_schema(&schema, &json!({"a": 1})).is_err());
+        assert!(validate_json_schema(&schema, &json!({"a": -1, "b": 2})).is_err());
+        assert!(validate_json_schema(&schema, &json!({"a": 1, "b": 2, "extra": true})).is_err());
+        assert!(validate_json_schema(&schema, &json!({"a": 1, "b": 2, "tags": [""]})).is_err());
+    }
+}

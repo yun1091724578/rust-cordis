@@ -102,6 +102,20 @@ const CRATE_RULES: &[CrateRule] = &[
         forbidden_tokio_features: &["full"],
     },
     CrateRule {
+        name: "rust-cordis-process",
+        tier: 2,
+        forbidden_deps: &[
+            "reqwest",
+            "rust-cordis-abi",
+            "rust-cordis-host",
+            "rust-cordis-sdk",
+            "rust-cordis-macros",
+            "cordis-components",
+            "cordis-cli",
+        ],
+        forbidden_tokio_features: &["full"],
+    },
+    CrateRule {
         name: "cordis-components",
         tier: 3,
         forbidden_deps: &["reqwest", "rust-cordis-host", "cordis-cli"],
@@ -2277,6 +2291,7 @@ mod tests {
                 },
                 { "name": "rust-cordis-sdk", "manifest_path": manifest("sdk"), "dependencies": [] },
                 { "name": "rust-cordis-host", "manifest_path": manifest("host"), "dependencies": [] },
+                { "name": "rust-cordis-process", "manifest_path": manifest("process"), "dependencies": [] },
                 { "name": "cordis-components", "manifest_path": manifest("components"), "dependencies": [] },
                 { "name": "cordis-cli", "manifest_path": manifest("cli"), "dependencies": [] }
             ]
@@ -2322,6 +2337,7 @@ mod tests {
                 },
                 { "name": "rust-cordis-sdk", "manifest_path": manifest("sdk"), "dependencies": [] },
                 { "name": "rust-cordis-host", "manifest_path": manifest("host"), "dependencies": [] },
+                { "name": "rust-cordis-process", "manifest_path": manifest("process"), "dependencies": [] },
                 { "name": "cordis-components", "manifest_path": manifest("components"), "dependencies": [] },
                 { "name": "cordis-cli", "manifest_path": manifest("cli"), "dependencies": [] }
             ]
@@ -2425,6 +2441,13 @@ version = "0.1.3"
                     "dependencies": []
                 },
                 {
+                    "name": "rust-cordis-process",
+                    "manifest_path": manifest("process"),
+                    "dependencies": [
+                        { "name": "rust-cordis-host", "kind": null, "features": [] }
+                    ]
+                },
+                {
                     "name": "cordis-components",
                     "manifest_path": manifest("components"),
                     "dependencies": []
@@ -2465,6 +2488,12 @@ version = "0.1.3"
             violations
                 .iter()
                 .any(|v| v.contains("rust-cordis-sdk") && v.contains("rust-cordis-host")),
+            "{violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("rust-cordis-process") && v.contains("rust-cordis-host")),
             "{violations:?}"
         );
         assert!(

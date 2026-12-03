@@ -1,0 +1,18 @@
+[package]
+name = "rust-cordis-process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Out-of-process Tier-3 supervised subprocess carrier for Cordis (NDJSON stdio, OS process-tree & resource-limit isolation, zero core/abi changes)"
+
+[dependencies]
+cordis-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
