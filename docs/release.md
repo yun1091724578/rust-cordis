@@ -12,6 +12,7 @@
 
 ## 版本摘要
 
+- **`0.1.10`**（tag `v0.1.10`）：非破坏增量与修复——`#[cordis::service]` 支持 `CallContext`（含 `#[ctx]` 别名）、`#[stream]` + `StreamSink`（含 `#[sink]` 别名）、`trace_native_calls` 与 `stream_window`；修复无 `TraceSink` 时 T2 Pending 续延丢失 `correlation_id`；拆分 `abi`/`host` 模块边界并新增确定性 fuzz 测试与 CI `cargo-semver-checks` 硬门禁；清理过时文档与悬空 ADR 引用。
 - **`0.1.9`**（tag `v0.1.9`，详见 [ADR 0013](adr/0013-declarative-capabilities-unified-errors-and-call-cancellation.md)）：三平面底座升级——声明式 `optional_inject` 与挂载后硬封闭（`OP_CAPABILITIES`）、`rust-cordis-abi` 纯数据 `ErrorPayload` 子集与单一 `TypeId` 统一错误、正交调用控制面 `CallContext` / `CallOptions` 与跨载体协作取消（`OP_CANCEL`）；`PluginDesc` / `HostApi` 二进制布局保持 100% 冻结。
 - **`0.1.8`**（tag `v0.1.8`）：代次取消令牌 `generation_cancel_token`、`StreamErrorKind` / `fail_after_drain`、`ExternService::{stream_window, is_async_stream, trace_native_calls}` 与 `rust-cordis-sdk` 可选 `macros` feature。
 - **`0.1.7`**（tag `v0.1.7`）：ABI 边界内存安全（Miri 零 UB）、`Fiber::unload` 幂等与生命周期收敛、per-App 策略下沉与三平台/1M-soak/dhat 验证闭环。
