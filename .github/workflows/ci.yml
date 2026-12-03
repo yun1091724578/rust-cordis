@@ -87,3 +87,28 @@ jobs:
             --config 'patch.crates-io.rust-cordis-core.path="crates/core"' \
             --config 'patch.crates-io.rust-cordis-abi.path="crates/abi"' \
             --config 'patch.crates-io.rust-cordis-macros.path="crates/macros"'
+
+  semver:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo xtask verify-toolchain 1.98.1
+      - name: Install cargo-semver-checks
+        shell: bash
+        run: |
+          if ! cargo semver-checks --version 2>/dev/null | grep -q '0\.52\.0'; then
+            cargo install --locked cargo-semver-checks --version 0.52.0
+          fi
+      - name: Check SemVer compatibility against crates.io baseline
+        run: >
+          cargo semver-checks check-release
+          --package rust-cordis-abi
+          --package rust-cordis-core
+          --package rust-cordis-host
+          --package rust-cordis-sdk
+          --all-features
