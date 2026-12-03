@@ -1,4 +1,4 @@
-//! 多会话并发归因（ADR 0011）：
+//! 多会话并发归因（ADR 0009 §2.2）：
 //! - 16 个并发会话在多线程 Tokio 运行时上同时调用共享 T2 链
 //!   `m@1 →(PENDING) p@1 →(续延恢复后) c@1`；
 //! - 同时验证 `Ctx::with_correlation` 与 `scope_correlation` 两条入口；
@@ -369,6 +369,188 @@ async fn outbound_timeout_preserves_session_correlation_id() {
             "出站看门狗超时记录必须保留发起会话的 correlation_id"
         );
     }
+
+    app.close().await;
+}
+
+fn no_sink_inflight() -> &'static Mutex<HashMap<u64, u64>> {
+    static MAP: OnceLock<Mutex<HashMap<u64, u64>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn no_sink_cont_corr() -> &'static Mutex<Option<String>> {
+    static SLOT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+unsafe extern "C" fn no_sink_mid_call(
+    handle: u64,
+    op: u32,
+    a: Blob,
+    _b: Blob,
+    out: *mut Out,
+) -> i32 {
+    match op {
+        OP_APPLY => provide(handle, "m_nosink@1", r#"["run"]"#, 1, out),
+        OP_CALLBACK => {
+            let payload: Value = serde_json::from_slice(a.as_bytes()).unwrap_or(Value::Null);
+            let cb_id = payload.get("id").and_then(Value::as_u64).unwrap_or(0);
+            if cb_id == 1 {
+                let Some(dispatch_id) = payload.get("dispatch_id").and_then(Value::as_u64) else {
+                    return STATUS_UNSUPPORTED;
+                };
+                let cont = CONT_SEQ.fetch_add(1, Ordering::Relaxed);
+                no_sink_inflight().lock().unwrap().insert(cont, dispatch_id);
+                let arg_json = payload["args"].get(0).cloned().unwrap_or(Value::Null);
+                let (status, text) =
+                    call_iface_args(handle, "p@1", "run", &arg_json.to_string(), cont);
+                if status != STATUS_OK {
+                    no_sink_inflight().lock().unwrap().remove(&cont);
+                    (*out).write(text.as_bytes());
+                    return status;
+                }
+                let reply: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                if reply.get("pending").and_then(Value::as_bool) == Some(true) {
+                    (*out).write(b"");
+                    return STATUS_PENDING;
+                }
+                no_sink_inflight().lock().unwrap().remove(&cont);
+                (*out).write(br#"{"ret":"inline"}"#);
+                return STATUS_OK;
+            }
+            if let Some(inbound_dispatch) = no_sink_inflight().lock().unwrap().remove(&cb_id) {
+                *no_sink_cont_corr().lock().unwrap() =
+                    cordis_core::current_correlation_id().map(|id| id.to_string());
+                let (status, text) = call_iface_args(handle, "c_t1@1", "inspect", "[]", 0);
+                let value = if status != STATUS_OK {
+                    json!({ "error": text })
+                } else {
+                    let reply: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                    reply.get("result").cloned().unwrap_or(Value::Null)
+                };
+                let Some(fulfill) = host_api().ctx_fulfill else {
+                    return STATUS_UNSUPPORTED;
+                };
+                let mut buffer = [0u8; 512];
+                let mut slot = Out {
+                    ptr: buffer.as_mut_ptr(),
+                    cap: buffer.len(),
+                    len: 0,
+                };
+                let _ = fulfill(
+                    handle,
+                    inbound_dispatch,
+                    Blob::new(value.to_string().as_bytes()),
+                    &mut slot,
+                );
+                (*out).write(b"");
+                return STATUS_OK;
+            }
+            STATUS_UNSUPPORTED
+        }
+        OP_DISPOSE => (*out).write(b""),
+        _ => STATUS_UNSUPPORTED,
+    }
+}
+
+struct InspectCorrService;
+
+impl cordis_core::ExternService for InspectCorrService {
+    fn service(&self) -> &str {
+        "c_t1"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn methods(&self) -> Vec<String> {
+        vec!["inspect".to_string()]
+    }
+
+    fn call(
+        &self,
+        call_ctx: cordis_core::CallContext,
+        _method: String,
+        _args: Config,
+    ) -> cordis_core::BoxFuture<cordis_core::Result<Config>> {
+        let ctx_corr = call_ctx.correlation_id().map(str::to_string);
+        let tls_corr = cordis_core::current_correlation_id().map(|id| id.to_string());
+        Box::pin(async move {
+            Ok(json!({
+                "call_ctx": ctx_corr,
+                "tls": tls_corr,
+            }))
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_continuation_preserves_correlation_without_trace_sink() {
+    *no_sink_cont_corr().lock().unwrap() = None;
+    let app = App::new();
+    // 故意不安装 TraceSink：验证 correlation 传播与 TraceSink 开关解耦。
+    assert!(!app.root.store.has_trace_sink());
+
+    let t1_leaf = {
+        let f = app.root.plugin(
+            cordis_core::plugin_fn("corr-t1-leaf", Inject::default(), |ctx, _cfg| {
+                Box::pin(async move {
+                    ctx.provide_iface("c_t1@1", std::sync::Arc::new(InspectCorrService))?;
+                    Ok(())
+                })
+            }),
+            Config::Null,
+        );
+        f.settle().await;
+        f
+    };
+    let pending = {
+        let f = app.root.plugin(
+            abi_plugin("corr-p-nosink", Inject::default(), pending_call),
+            Config::Null,
+        );
+        f.settle().await;
+        f
+    };
+    let mid = {
+        let f = app.root.plugin(
+            abi_plugin(
+                "corr-m-nosink",
+                Inject::of(&["p@1", "c_t1@1"]),
+                no_sink_mid_call,
+            ),
+            Config::Null,
+        );
+        f.settle().await;
+        f
+    };
+    assert_eq!(t1_leaf.state(), FiberState::Active);
+    assert_eq!(pending.state(), FiberState::Active);
+    assert_eq!(mid.state(), FiberState::Active);
+
+    let res = app
+        .root
+        .with_correlation("sess-no-sink")
+        .call_iface("m_nosink@1", 1, "run", json!({ "delay_ms": 15 }))
+        .await
+        .expect("无 TraceSink 时 Pending 续延链也应正常完成");
+
+    assert_eq!(
+        no_sink_cont_corr().lock().unwrap().as_deref(),
+        Some("sess-no-sink"),
+        "无 TraceSink 时续延交付也必须恢复当前 correlation_id"
+    );
+    assert_eq!(
+        res["call_ctx"],
+        json!("sess-no-sink"),
+        "下游 T1 CallContext::correlation_id 必须收到原会话标识：{res:?}"
+    );
+    assert_eq!(
+        res["tls"],
+        json!("sess-no-sink"),
+        "下游 T1 current_correlation_id 必须收到原会话标识：{res:?}"
+    );
 
     app.close().await;
 }

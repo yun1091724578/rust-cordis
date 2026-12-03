@@ -7,6 +7,14 @@
 //! 3. `Dyn::new(Arc<dyn T>)` 会得到 `Arc<Arc<dyn T>>` ⇒ 值形态是 `Iface<dyn T>`（内核侧，M6）；
 //! 4. 支持按值声明 `CallContext`（或 `#[ctx]` 标注别名）、`#[stream]` + `StreamSink`（或 `#[sink]`
 //!    标注别名），以及 `trace_native_calls = true` / `stream_window = N`。
+//!    - 控制参数按**精确语法路径**识别（`CallContext` / `cordis::CallContext` / `cordis::core::CallContext`
+//!      等；`StreamSink` / `cordis::core::StreamSink` 等，不含 `cordis::StreamSink`），类型别名必须加
+//!      `#[ctx]` / `#[sink]`；用户自定义 JSON 参数应避免使用裸名 `CallContext` / `StreamSink`；
+//!    - `ExternService::is_async_stream()` 是**服务级**布尔值：trait 中只要存在至少一个生效的
+//!      `#[stream]` 方法，整个适配器都返回 `true`，同一服务上的普通方法经 `call_iface_stream`
+//!      调用时也会先要求 Tokio 运行时与活跃 fiber（否则返回 `LifecycleUnavailable`）；
+//!    - `#[stream]` 方法返回 `Ok(())` 后宏不自动调用 `sink.close()`（避免抢先关闭已移交后台任务的
+//!      `sink`），若未显式 `close()`，全部发送端句柄释放后消费者同样读到 `Ok(None)`。
 //!
 //! # 编译期拒绝的事（不静默降级）
 //! 非 `async fn`、接收者不是 `&self`、方法泛型、trait/impl 带泛型参数、`&CallContext`/`&StreamSink`、
@@ -101,7 +109,7 @@ struct Param {
     kind: ParamKind,
 }
 
-fn is_known_type_path(ty: &Type, suffixes: &[&[&str]]) -> bool {
+fn is_known_type_path(ty: &Type, exact_paths: &[&[&str]]) -> bool {
     let Type::Path(type_path) = ty else {
         return false;
     };
@@ -116,9 +124,13 @@ fn is_known_type_path(ty: &Type, suffixes: &[&[&str]]) -> bool {
         return false;
     }
     let names: Vec<String> = segments.iter().map(|seg| seg.ident.to_string()).collect();
-    suffixes.iter().any(|expected| {
+    exact_paths.iter().any(|expected| {
         names.len() == expected.len() && names.iter().zip(*expected).all(|(a, b)| a == b)
     })
+}
+
+fn cfg_attrs(attrs: &[Attribute]) -> Vec<&Attribute> {
+    attrs.iter().filter(|a| a.path().is_ident("cfg")).collect()
 }
 
 fn is_call_context_type(ty: &Type) -> bool {
@@ -550,11 +562,7 @@ fn expand_service(item: ItemTrait, service_args: ServiceArgs) -> syn::Result<Tok
         .map(|method| {
             let raw_name = method.ident.to_string();
             let method_name = raw_name.strip_prefix("r#").unwrap_or(&raw_name);
-            let cfgs: Vec<_> = method
-                .attrs
-                .iter()
-                .filter(|a| a.path().is_ident("cfg"))
-                .collect();
+            let cfgs = cfg_attrs(&method.attrs);
             quote! {
                 #(#cfgs)*
                 #method_name
@@ -566,11 +574,7 @@ fn expand_service(item: ItemTrait, service_args: ServiceArgs) -> syn::Result<Tok
     let arms = methods.iter().map(|method| {
         let raw_name = method.ident.to_string();
         let method_name = raw_name.strip_prefix("r#").unwrap_or(&raw_name);
-        let cfgs: Vec<_> = method
-            .attrs
-            .iter()
-            .filter(|a| a.path().is_ident("cfg"))
-            .collect();
+        let cfgs = cfg_attrs(&method.attrs);
         if method.is_stream {
             quote! {
                 #(#cfgs)*
@@ -601,11 +605,7 @@ fn expand_service(item: ItemTrait, service_args: ServiceArgs) -> syn::Result<Tok
     let has_method_arms = methods.iter().map(|method| {
         let raw_name = method.ident.to_string();
         let method_name = raw_name.strip_prefix("r#").unwrap_or(&raw_name);
-        let cfgs: Vec<_> = method
-            .attrs
-            .iter()
-            .filter(|a| a.path().is_ident("cfg"))
-            .collect();
+        let cfgs = cfg_attrs(&method.attrs);
         quote! {
             #(#cfgs)*
             #method_name => true,
@@ -641,11 +641,7 @@ fn expand_service(item: ItemTrait, service_args: ServiceArgs) -> syn::Result<Tok
 
     let stream_methods_impl = if methods.iter().any(|m| m.is_stream) {
         let stream_cfg_flags = methods.iter().filter(|m| m.is_stream).map(|method| {
-            let cfgs: Vec<_> = method
-                .attrs
-                .iter()
-                .filter(|a| a.path().is_ident("cfg"))
-                .collect();
+            let cfgs = cfg_attrs(&method.attrs);
             quote! {
                 #(#cfgs)*
                 ()
@@ -654,11 +650,7 @@ fn expand_service(item: ItemTrait, service_args: ServiceArgs) -> syn::Result<Tok
         let stream_arms = methods.iter().filter(|m| m.is_stream).map(|method| {
             let raw_name = method.ident.to_string();
             let method_name = raw_name.strip_prefix("r#").unwrap_or(&raw_name);
-            let cfgs: Vec<_> = method
-                .attrs
-                .iter()
-                .filter(|a| a.path().is_ident("cfg"))
-                .collect();
+            let cfgs = cfg_attrs(&method.attrs);
             let (open, takes, call_args) = build_open_and_takes(&companion, method);
             let call = &method.ident;
             quote! {

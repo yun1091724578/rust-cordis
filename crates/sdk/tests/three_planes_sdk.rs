@@ -441,3 +441,40 @@ async fn service_macro_supports_call_context_stream_trace_and_window() {
 
     app.close().await;
 }
+
+#[test]
+fn service_level_is_async_stream_gates_all_stream_calls_outside_tokio() {
+    let app = App::new();
+    ErrSvcService::provide(&app.root, Arc::new(ErrSvcImpl)).unwrap();
+    CtxSvcService::provide(
+        &app.root,
+        Arc::new(CtxSvcImpl {
+            entered_wait: Arc::new(tokio::sync::Notify::new()),
+        }),
+    )
+    .unwrap();
+
+    // 不含 #[stream] 方法的服务：is_async_stream() == false，无 Tokio 运行时也可走单值流回退。
+    assert!(!ErrSvcService::adapter(Arc::new(ErrSvcImpl)).is_async_stream());
+    assert!(app
+        .root
+        .call_iface_stream("errsvc@1", 1, "ok_echo", json!(["sync"]))
+        .is_ok());
+
+    // 含任一 #[stream] 方法的服务：is_async_stream() == true（服务级粒度），
+    // 即使调用的是同一服务上的非流式方法，在 Tokio 运行时之外走 call_iface_stream 也会被先验拦下。
+    let err = match app
+        .root
+        .call_iface_stream("ctx_svc@1", 1, "aliased", json!(["p"]))
+    {
+        Ok(_) => panic!("含 #[stream] 方法的服务在无 Tokio 运行时时应先验拒绝 call_iface_stream"),
+        Err(err) => err,
+    };
+    let stream_err = err
+        .downcast_ref::<cordis::core::StreamError>()
+        .expect("应返回结构化 StreamError");
+    assert_eq!(
+        stream_err.kind,
+        cordis::core::StreamErrorKind::LifecycleUnavailable
+    );
+}

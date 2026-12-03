@@ -721,14 +721,12 @@ pub(crate) unsafe extern "C" fn host_ctx_call_iface(
         move |resolved| {
             let traced = resolved.instance.ctx.store.has_trace_sink();
             let trace_parent = traced.then(call_scope_top).flatten();
-            let trace_correlation = traced
-                .then(|| {
-                    resolved
-                        .ctx
-                        .correlation_id_arc()
-                        .or_else(cordis_core::current_correlation_id)
-                })
-                .flatten();
+            // 关联标识属于调用控制面上下文（CallContext::correlation_id），
+            // 与是否安装 TraceSink 解耦，确保无 sink 时 Pending 续延仍能恢复会话标识。
+            let correlation_id = resolved
+                .ctx
+                .correlation_id_arc()
+                .or_else(cordis_core::current_correlation_id);
             // 宿主方法白名单准入：在服务解析、派发槽位分配与提供者执行之前校验，
             // 身份直接来自宿主绑定的 `resolved.ctx`（不依赖 TraceSink / current_caller_uid）。
             if resolved.ctx.store.has_call_auth_hook() {
@@ -746,7 +744,7 @@ pub(crate) unsafe extern "C" fn host_ctx_call_iface(
                             callee_plugin: service.clone(),
                             caller_uid: caller.fiber_uid,
                             parent_call_id: trace_parent.unwrap_or(0),
-                            correlation_id: trace_correlation,
+                            correlation_id,
                             started,
                         }
                         .record("host_unauthorized");
@@ -778,7 +776,7 @@ pub(crate) unsafe extern "C" fn host_ctx_call_iface(
                         continuation,
                         kind: ContinuationKind::Iface,
                         trace_parent,
-                        trace_correlation: trace_correlation.clone(),
+                        trace_correlation: correlation_id.clone(),
                     }),
                     stream: None,
                 },
@@ -802,7 +800,7 @@ pub(crate) unsafe extern "C" fn host_ctx_call_iface(
                         .map(|fiber| fiber.uid())
                         .unwrap_or(cordis_core::UID_ROOT),
                     parent_call_id: trace_parent.unwrap_or(0),
-                    correlation_id: trace_correlation,
+                    correlation_id,
                     started: std::time::Instant::now(),
                 })
             });
@@ -1737,7 +1735,7 @@ pub(crate) fn deliver_outbound(handle: u64, dispatch_id: u64, payload: &str) {
             gate.1.wait();
         }
     }
-    // 续延在“调用方那一跳”的调用作用域与关联标识下执行（ADR 0010 / ADR 0011）：
+    // 续延在“调用方那一跳”的调用作用域与关联标识下执行（ADR 0009 §2.2）：
     // PENDING 恢复后再发起的调用因此仍能挂回原来的父与所属会话。
     let _call_scope = trace_parent.map(call_scope_push);
     let _correlation = cordis_core::enter_correlation(trace_correlation);

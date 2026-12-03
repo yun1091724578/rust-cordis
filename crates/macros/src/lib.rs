@@ -56,7 +56,14 @@ fn finish(result: syn::Result<proc_macro2::TokenStream>) -> TokenStream {
 ///   object-safe 的服务接口）——违反时**编译期报错**，不静默降级；
 /// - 参数与返回值必须能走 JSON（`Serialize` / `DeserializeOwned`）：typed 面只在 T1 类型安全；
 ///   支持按值声明 `CallContext`（或 `#[ctx]` 标注别名）、`#[stream]` + `StreamSink`（或 `#[sink]`
-///   标注别名），以及 `trace_native_calls = true` / `stream_window = N`；
+///   标注别名），以及 `trace_native_calls = true` / `stream_window = N`：
+///   - 控制参数按**精确语法路径**识别（`CallContext` / `cordis::CallContext` /
+///     `cordis::core::CallContext` / `cordis_core::CallContext` 等；`StreamSink` /
+///     `cordis::core::StreamSink` / `cordis_core::StreamSink` 等）；类型别名**必须**加
+///     `#[ctx]` 或 `#[sink]`，用户自定义 JSON 参数应避免使用裸名 `CallContext` / `StreamSink`；
+///   - `ExternService::is_async_stream()` 是**服务级**标记：只要 trait 中存在至少一个生效的
+///     `#[stream]` 方法，整个适配器返回 `true`，同一服务上的普通方法经 `call_iface_stream`
+///     调用时也会先校验 Tokio 运行时与活跃 fiber（否则返回 `LifecycleUnavailable`）；
 /// - 事件与服务的名字**照字面用**，宏不加任何前缀。
 #[proc_macro_attribute]
 pub fn service(args: TokenStream, input: TokenStream) -> TokenStream {

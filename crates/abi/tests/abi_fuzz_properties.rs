@@ -247,6 +247,13 @@ fn prop_host_api_and_plugin_desc_field_at_size_gate_and_overflow() {
 
     let host_full = std::mem::size_of::<HostApi>();
     let desc_full = std::mem::size_of::<PluginDesc>();
+    let u32_size = std::mem::size_of::<u32>();
+    type AttachFn = unsafe extern "C" fn(*const HostApi);
+    type CallFn = unsafe extern "C" fn(u64, u32, Blob, Blob, *mut Out) -> i32;
+    let attach_off = std::mem::offset_of!(PluginDesc, attach);
+    let attach_end = attach_off + std::mem::size_of::<AttachFn>();
+    let call_off = std::mem::offset_of!(PluginDesc, call);
+    let call_end = call_off + std::mem::size_of::<CallFn>();
 
     for iter in 0..n {
         let host_declared = rng.gen_range(host_full + 1).min(host_full);
@@ -280,15 +287,36 @@ fn prop_host_api_and_plugin_desc_field_at_size_gate_and_overflow() {
 
         let host_got = unsafe { host.field_at::<u32>(offset) };
         let host_expected = offset
-            .checked_add(std::mem::size_of::<u32>())
+            .checked_add(u32_size)
             .is_some_and(|end| host_declared >= end);
         assert_eq!(host_got.is_some(), host_expected, "seed={seed} iter={iter}");
 
-        let desc_got = unsafe { PluginDesc::field_at::<u32>(&desc, offset) };
-        let desc_expected = offset
-            .checked_add(std::mem::size_of::<u32>())
-            .is_some_and(|end| desc_declared >= end);
-        assert_eq!(desc_got.is_some(), desc_expected, "seed={seed} iter={iter}");
+        // Avoid reading partial bytes of function pointers (`attach`/`call`) as `u32`,
+        // which Miri rejects as partial-pointer provenance reads. Instead test those
+        // pointer fields with their exact function-pointer types below.
+        let overlaps_fn_ptr = offset.checked_add(u32_size).is_some_and(|end| {
+            (offset < attach_end && end > attach_off) || (offset < call_end && end > call_off)
+        });
+        if !overlaps_fn_ptr {
+            let desc_got = unsafe { PluginDesc::field_at::<u32>(&desc, offset) };
+            let desc_expected = offset
+                .checked_add(u32_size)
+                .is_some_and(|end| desc_declared >= end);
+            assert_eq!(desc_got.is_some(), desc_expected, "seed={seed} iter={iter}");
+        }
+
+        let attach_got = unsafe { PluginDesc::field_at::<AttachFn>(&desc, attach_off) };
+        assert_eq!(
+            attach_got.is_some(),
+            desc_declared >= attach_end,
+            "seed={seed} iter={iter} attach_off={attach_off}"
+        );
+        let call_got = unsafe { PluginDesc::field_at::<CallFn>(&desc, call_off) };
+        assert_eq!(
+            call_got.is_some(),
+            desc_declared >= call_end,
+            "seed={seed} iter={iter} call_off={call_off}"
+        );
     }
     assert!(unsafe { PluginDesc::field_at::<u32>(std::ptr::null(), 0) }.is_none());
 }

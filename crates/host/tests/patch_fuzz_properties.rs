@@ -116,17 +116,21 @@ fn fuzz_parse_entries_patches_and_inject_never_panic() {
         "plugins:\n  ~group:\n    isolate: true\n    startup: optional\n    children:\n      b:2:\n        name: b\n",
         "plugins:\n  c:1:\n    inject:\n      required: [svc@1]\n      optional: [opt@1]\n",
     ];
-    let (mut rng, _seed) = Rng::from_env();
+    let (mut rng, seed) = Rng::from_env();
     let n = iters(400);
 
-    for _ in 0..n {
+    for iter in 0..n {
         let base = SEEDS[rng.gen_range(SEEDS.len())];
         let mutated = mutate_yaml(&mut rng, base);
-        let _ = parse_entries(&mutated);
-        let _ = parse_patches(&mutated);
-
         let random_val = rng.gen_json_value(3);
-        let _ = parse_inject(&random_val);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = parse_entries(&mutated);
+            let _ = parse_patches(&mutated);
+            let _ = parse_inject(&random_val);
+        }));
+        if res.is_err() {
+            panic!("seed={seed} iter={iter}: parser panicked on yaml={mutated:?} inject={random_val:?}");
+        }
     }
 }
 
