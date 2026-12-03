@@ -72,14 +72,14 @@ dependencies = [
 
 [[package]]
 name = "rust-cordis-abi"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "rust-cordis-core"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "rust-cordis-abi",
  "serde_json",
@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "rust-cordis-host"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "rust-cordis-abi",
  "rust-cordis-core",
