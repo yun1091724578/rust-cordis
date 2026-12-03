@@ -1,19 +1,10 @@
 //! 配置文件的原子写、同目录锁、指纹与稳读工具（从 loader.rs 拆分）。
 
 use super::{ConfigFiles, FileSnapshot};
+pub(super) use crate::staging::fingerprint;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, UNIX_EPOCH};
-pub(super) fn fingerprint(path: &std::path::Path) -> Option<(u64, u64)> {
-    let metadata = std::fs::metadata(path).ok()?;
-    let mtime = metadata
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_nanos() as u64;
-    Some((mtime, metadata.len()))
-}
+use std::time::Duration;
 
 /// 主配置 + patch 层的指纹（每一份各自一个；缺文件是 `None`，创建出来也算变化）。
 pub(super) fn config_fingerprint(files: &ConfigFiles) -> Vec<Option<(u64, u64)>> {

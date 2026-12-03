@@ -138,6 +138,8 @@ pub fn check_repo(repo_root: &Path) -> Vec<String> {
     violations.extend(check_workspace_crate_dag(repo_root));
     violations.extend(check_consumer_lockfile_sync(repo_root));
     violations.extend(check_markdown_doc_links(repo_root));
+    violations.extend(check_workspace_module_boundaries(repo_root));
+    violations.extend(check_host_source_loader_boundary(repo_root));
     violations
 }
 
@@ -1340,6 +1342,650 @@ fn check_markdown_doc_links(repo_root: &Path) -> Vec<String> {
     violations
 }
 
+fn collect_rs_files(dir: &Path) -> (Vec<PathBuf>, Vec<String>) {
+    let mut files = Vec::new();
+    let mut errors = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let entries = match std::fs::read_dir(&cur) {
+            Ok(entries) => entries,
+            Err(err) => {
+                errors.push(format!(
+                    "无法读取目录 `{}`（fail closed）: {err}",
+                    cur.display()
+                ));
+                continue;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    errors.push(format!(
+                        "读取目录 `{}` 项失败（fail closed）: {err}",
+                        cur.display()
+                    ));
+                    continue;
+                }
+            };
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    (files, errors)
+}
+
+fn skip_line_comment(bytes: &[u8], mut i: usize) -> usize {
+    i += 2;
+    while i < bytes.len() && bytes[i] != b'\n' {
+        i += 1;
+    }
+    i
+}
+
+fn skip_block_comment(bytes: &[u8], mut i: usize, line: &mut usize) -> usize {
+    i += 2;
+    let mut comment_depth = 1usize;
+    while i < bytes.len() && comment_depth > 0 {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            comment_depth += 1;
+            i += 2;
+        } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            comment_depth -= 1;
+            i += 2;
+        } else {
+            if bytes[i] == b'\n' {
+                *line += 1;
+            }
+            i += 1;
+        }
+    }
+    i
+}
+
+fn try_skip_raw_string(bytes: &[u8], i: usize, line: &mut usize) -> Option<usize> {
+    let len = bytes.len();
+    let b = bytes[i];
+    let mut j = if b == b'r' {
+        i + 1
+    } else if b == b'b' && i + 1 < len && bytes[i + 1] == b'r' {
+        i + 2
+    } else {
+        return None;
+    };
+    let mut hashes = 0usize;
+    while j < len && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j >= len || bytes[j] != b'"' {
+        return None;
+    }
+    j += 1;
+    while j < len {
+        if bytes[j] == b'\n' {
+            *line += 1;
+        }
+        if bytes[j] == b'"' {
+            let mut k = 0usize;
+            while k < hashes && j + 1 + k < len && bytes[j + 1 + k] == b'#' {
+                k += 1;
+            }
+            if k == hashes {
+                return Some(j + 1 + hashes);
+            }
+        }
+        j += 1;
+    }
+    Some(j)
+}
+
+fn skip_quoted_string(bytes: &[u8], mut i: usize, line: &mut usize) -> usize {
+    let len = bytes.len();
+    i += if bytes[i] == b'b' { 2 } else { 1 };
+    while i < len {
+        if bytes[i] == b'\\' {
+            if i + 1 < len && bytes[i + 1] == b'\n' {
+                *line += 1;
+            }
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'\n' {
+            *line += 1;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn try_skip_char_literal(src: &str, bytes: &[u8], i: usize) -> Option<usize> {
+    let len = bytes.len();
+    if i + 2 < len && bytes[i + 1] == b'\\' {
+        let mut j = i + 3;
+        while j < len && j <= i + 11 {
+            if bytes[j] == b'\'' {
+                return Some(j + 1);
+            }
+            j += 1;
+        }
+        return None;
+    }
+    if i + 1 < len && bytes[i + 1] != b'\'' && bytes[i + 1] != b'\n' {
+        let slice = &src[i + 1..];
+        if let Some(ch) = slice.chars().next() {
+            let after = i + 1 + ch.len_utf8();
+            if after < len && bytes[after] == b'\'' {
+                return Some(after + 1);
+            }
+        }
+    }
+    None
+}
+
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize, line: &mut usize) -> usize {
+    let len = bytes.len();
+    while i < len {
+        if bytes[i].is_ascii_whitespace() {
+            if bytes[i] == b'\n' {
+                *line += 1;
+            }
+            i += 1;
+        } else if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i = skip_line_comment(bytes, i);
+        } else if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i = skip_block_comment(bytes, i, line);
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn is_use_boundary(tail: &[u8]) -> bool {
+    tail.first()
+        .is_some_and(|c| c.is_ascii_whitespace() || *c == b':')
+        || tail.starts_with(b"/*")
+        || tail.starts_with(b"//")
+}
+
+fn is_pub_boundary(tail: &[u8]) -> bool {
+    tail.first()
+        .is_some_and(|c| c.is_ascii_whitespace() || *c == b'(')
+        || tail.starts_with(b"/*")
+        || tail.starts_with(b"//")
+}
+
+/// 扫描 Rust 源码中的顶层（花括号深度 0）`use ...;` 语句，跳过注释、字符串与字符字面量。
+///
+/// 返回 `(1-based 起始行号, 规范化后的语句文本)`。
+fn extract_top_level_use_statements(src: &str) -> Vec<(usize, String)> {
+    let src = src.strip_prefix('\u{FEFF}').unwrap_or(src);
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut depth = 0usize;
+    let mut stmt_start = true;
+    let mut collecting: Option<(usize, String)> = None;
+    let mut out = Vec::new();
+
+    // 可选行首 shebang（如 `#!/usr/bin/env ...`），区别于内部属性 `#![...]`
+    if bytes.starts_with(b"#!") {
+        let mut s = 2usize;
+        while s < len && matches!(bytes[s], b' ' | b'\t') {
+            s += 1;
+        }
+        if s < len && bytes[s] != b'[' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+        }
+    }
+
+    let push_char = |collecting: &mut Option<(usize, String)>, ch: char| {
+        if let Some((_, buf)) = collecting {
+            buf.push(ch);
+        }
+    };
+
+    while i < len {
+        let b = bytes[i];
+
+        // 行注释
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i = skip_line_comment(bytes, i);
+            push_char(&mut collecting, ' ');
+            continue;
+        }
+
+        // 块注释（支持嵌套）
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i = skip_block_comment(bytes, i, &mut line);
+            push_char(&mut collecting, ' ');
+            continue;
+        }
+
+        // 原始字符串 r"..." / r#"..."# / br"..." / br#"..."#
+        if let Some(next_i) = try_skip_raw_string(bytes, i, &mut line) {
+            i = next_i;
+            stmt_start = false;
+            continue;
+        }
+
+        // 普通字符串 "..." 或 b"..."
+        if b == b'"' || (b == b'b' && i + 1 < len && bytes[i + 1] == b'"') {
+            i = skip_quoted_string(bytes, i, &mut line);
+            stmt_start = false;
+            continue;
+        }
+
+        // 字符字面量（区分于 `'a` 生命周期：只消费 `'\\...'` 或 `'X'`）
+        if b == b'\'' {
+            if let Some(next_i) = try_skip_char_literal(src, bytes, i) {
+                i = next_i;
+                stmt_start = false;
+                continue;
+            }
+            // 否则是生命周期如 `'a`
+            i += 1;
+            stmt_start = false;
+            continue;
+        }
+
+        // 顶层属性 `#[...]` / `#![...]` 不破坏语句起始判断
+        if depth == 0 && stmt_start && collecting.is_none() && b == b'#' {
+            let mut attr_start = i + 1;
+            if attr_start < len && bytes[attr_start] == b'!' {
+                attr_start += 1;
+            }
+            while attr_start < len && matches!(bytes[attr_start], b' ' | b'\t') {
+                attr_start += 1;
+            }
+            if attr_start < len && bytes[attr_start] == b'[' {
+                let mut attr_depth = 1usize;
+                i = attr_start + 1;
+                while i < len && attr_depth > 0 {
+                    if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+                        i = skip_line_comment(bytes, i);
+                        continue;
+                    }
+                    if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                        i = skip_block_comment(bytes, i, &mut line);
+                        continue;
+                    }
+                    if let Some(next_i) = try_skip_raw_string(bytes, i, &mut line) {
+                        i = next_i;
+                        continue;
+                    }
+                    if bytes[i] == b'"' || (bytes[i] == b'b' && i + 1 < len && bytes[i + 1] == b'"')
+                    {
+                        i = skip_quoted_string(bytes, i, &mut line);
+                        continue;
+                    }
+                    if bytes[i] == b'\'' {
+                        if let Some(next_i) = try_skip_char_literal(src, bytes, i) {
+                            i = next_i;
+                            continue;
+                        }
+                    }
+                    match bytes[i] {
+                        b'[' => attr_depth += 1,
+                        b']' => attr_depth -= 1,
+                        b'\n' => line += 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+
+        // 在顶层语句起点识别 `use`（或 `pub ... use`）
+        if depth == 0 && stmt_start && collecting.is_none() {
+            if b.is_ascii_whitespace() {
+                if b == b'\n' {
+                    line += 1;
+                }
+                i += 1;
+                continue;
+            }
+            let rest = &bytes[i..];
+            if rest.starts_with(b"use") && is_use_boundary(&rest[3..]) {
+                collecting = Some((line, String::from("use")));
+                i += 3;
+                stmt_start = false;
+                continue;
+            }
+            if rest.starts_with(b"pub") && is_pub_boundary(&rest[3..]) {
+                // 跳过 `pub` / `pub(...)` 后检查是否紧跟 `use`
+                let mut l = line;
+                let mut j = skip_ws_and_comments(bytes, i + 3, &mut l);
+                if j < len && bytes[j] == b'(' {
+                    let mut pdepth = 1usize;
+                    j += 1;
+                    while j < len && pdepth > 0 {
+                        match bytes[j] {
+                            b'(' => pdepth += 1,
+                            b')' => pdepth -= 1,
+                            b'\n' => l += 1,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    j = skip_ws_and_comments(bytes, j, &mut l);
+                }
+                let tail = &bytes[j..];
+                if tail.starts_with(b"use") && is_use_boundary(&tail[3..]) {
+                    collecting = Some((line, String::from("use")));
+                    line = l;
+                    i = j + 3;
+                    stmt_start = false;
+                    continue;
+                }
+            }
+        }
+
+        let ch = src[i..].chars().next().unwrap();
+        if ch == '\n' {
+            line += 1;
+        }
+        match ch {
+            '{' => {
+                depth += 1;
+                push_char(&mut collecting, ch);
+                stmt_start = false;
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                push_char(&mut collecting, ch);
+                if depth == 0 && collecting.is_none() {
+                    stmt_start = true;
+                }
+            }
+            ';' => {
+                if depth == 0 {
+                    if let Some((start_line, mut buf)) = collecting.take() {
+                        buf.push(';');
+                        let normalized = buf.split_whitespace().collect::<Vec<_>>().join(" ");
+                        out.push((start_line, normalized));
+                    }
+                    stmt_start = true;
+                } else {
+                    push_char(&mut collecting, ch);
+                }
+            }
+            _ => {
+                if let Some((_, buf)) = collecting.as_mut() {
+                    if ch.is_ascii_whitespace() {
+                        if !buf.ends_with(' ') {
+                            buf.push(' ');
+                        }
+                    } else {
+                        buf.push(ch);
+                    }
+                } else if !ch.is_ascii_whitespace() {
+                    stmt_start = false;
+                }
+            }
+        }
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// 模块边界规则（工作区级）：非测试模块禁止顶层通配符导入（fail-closed）。
+///
+/// 扫描 `crates/*/src/` 下所有非测试 `.rs` 文件（专用 `tests.rs` / `*_tests.rs` 除外），
+/// 禁止任何在花括号深度 0 出现的 `use ...::*;`（含 `use super::*;`、`use crate::*;`、
+/// `use file_io::*;`、`use ffi_exports::*;`、`pub(crate) use ...::*;` 等）。
+/// 内联 `#[cfg(test)] mod tests { use super::*; }` 与内联平台子模块（如 `mod imp`）处于
+/// 花括号深度 >= 1，自然放行。
+fn check_workspace_module_boundaries(repo_root: &Path) -> Vec<String> {
+    let crates_dir = repo_root.join("crates");
+    let entries = match std::fs::read_dir(&crates_dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            return vec![format!(
+                "未在 `{}` 中发现 `crates/` 目录（fail closed）: {err}",
+                repo_root.display()
+            )];
+        }
+    };
+
+    let mut violations = Vec::new();
+    let mut crate_src_dirs = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(e) => {
+                let src = e.path().join("src");
+                if src.is_dir() {
+                    crate_src_dirs.push(src);
+                }
+            }
+            Err(err) => {
+                violations.push(format!(
+                    "读取 `{}` 目录项失败（fail closed）: {err}",
+                    crates_dir.display()
+                ));
+            }
+        }
+    }
+    crate_src_dirs.sort();
+
+    if crate_src_dirs.is_empty() {
+        violations.push(format!(
+            "未在 `{}` 下发现任何 `<crate>/src` 目录（fail closed）",
+            crates_dir.display()
+        ));
+        return violations;
+    }
+
+    for src_dir in crate_src_dirs {
+        let (files, dir_errors) = collect_rs_files(&src_dir);
+        violations.extend(dir_errors);
+        if files.is_empty() {
+            let rel_dir = src_dir
+                .strip_prefix(repo_root)
+                .unwrap_or(&src_dir)
+                .to_string_lossy()
+                .replace('\\', "/");
+            violations.push(format!(
+                "未在 `{rel_dir}` 中发现任何 `.rs` 源文件（fail closed）"
+            ));
+            continue;
+        }
+
+        for path in files {
+            let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if file_name == "tests.rs" || file_name.ends_with("_tests.rs") {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(repo_root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let Ok(src) = std::fs::read_to_string(&path) else {
+                violations.push(format!("{rel}: 无法读取源文件（fail closed）"));
+                continue;
+            };
+            for (line_no, stmt) in extract_top_level_use_statements(&src) {
+                if stmt.contains('*') {
+                    violations.push(format!(
+                        "{rel}:{line_no}: 模块边界规则禁止非测试模块顶层通配符导入 `{stmt}`"
+                    ));
+                }
+            }
+        }
+    }
+    violations
+}
+
+fn strip_comments_and_strings_preserving_lines(src: &str) -> String {
+    let src = src.strip_prefix('\u{FEFF}').unwrap_or(src);
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut line = 1usize;
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i = skip_line_comment(bytes, i);
+            out.push(' ');
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let prev_line = line;
+            i = skip_block_comment(bytes, i, &mut line);
+            for _ in prev_line..line {
+                out.push('\n');
+            }
+            out.push(' ');
+            continue;
+        }
+        if let Some(next_i) = try_skip_raw_string(bytes, i, &mut line) {
+            let prev_line = line;
+            let _ = prev_line;
+            // Count newlines inside the skipped span directly so line count stays exact
+            for &byte in &bytes[i..next_i] {
+                if byte == b'\n' {
+                    out.push('\n');
+                }
+            }
+            out.push(' ');
+            i = next_i;
+            continue;
+        }
+        if b == b'"' || (b == b'b' && i + 1 < len && bytes[i + 1] == b'"') {
+            let next_i = skip_quoted_string(bytes, i, &mut line);
+            for &byte in &bytes[i..next_i] {
+                if byte == b'\n' {
+                    out.push('\n');
+                }
+            }
+            out.push(' ');
+            i = next_i;
+            continue;
+        }
+        if b == b'\'' {
+            if let Some(next_i) = try_skip_char_literal(src, bytes, i) {
+                out.push(' ');
+                i = next_i;
+                continue;
+            }
+        }
+        let ch = src[i..].chars().next().unwrap();
+        if ch == '\n' {
+            line += 1;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn has_standalone_loader_path(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut offset = 0usize;
+    while let Some(pos) = line[offset..].find("loader::") {
+        let abs = offset + pos;
+        let prev_is_ident =
+            abs > 0 && (bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
+        if !prev_is_ident {
+            return true;
+        }
+        offset = abs + "loader::".len();
+    }
+    false
+}
+
+/// `source-loader` 单向边界规则：`host::source` 禁止反向依赖 `loader`（fail-closed）。
+fn check_host_source_loader_boundary(repo_root: &Path) -> Vec<String> {
+    let source_rs = repo_root.join("crates/host/src/source.rs");
+    let source_dir = repo_root.join("crates/host/src/source");
+    let mut violations = Vec::new();
+
+    if !source_rs.is_file() {
+        violations.push("未发现 `crates/host/src/source.rs`（fail closed）".to_string());
+    }
+    if !source_dir.is_dir() {
+        violations.push("未发现 `crates/host/src/source/` 目录（fail closed）".to_string());
+        return violations;
+    }
+
+    let (mut files, dir_errors) = collect_rs_files(&source_dir);
+    violations.extend(dir_errors);
+    if files.is_empty() {
+        violations.push(
+            "未在 `crates/host/src/source/` 中发现任何 `.rs` 源文件（fail closed）".to_string(),
+        );
+    }
+    if source_rs.is_file() {
+        files.insert(0, source_rs);
+    }
+
+    for path in files {
+        let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if file_name == "tests.rs" || file_name.ends_with("_tests.rs") {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(repo_root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let Ok(src) = std::fs::read_to_string(&path) else {
+            violations.push(format!("{rel}: 无法读取源文件（fail closed）"));
+            continue;
+        };
+
+        let mut flagged_lines = BTreeSet::new();
+        for (line_no, stmt) in extract_top_level_use_statements(&src) {
+            if stmt.contains("crate::loader")
+                || stmt.contains("super::loader")
+                || has_standalone_loader_path(&stmt)
+            {
+                flagged_lines.insert(line_no);
+            }
+        }
+
+        let stripped = strip_comments_and_strings_preserving_lines(&src);
+        for (idx, line) in stripped.lines().enumerate() {
+            if line.contains("crate::loader")
+                || line.contains("super::loader")
+                || has_standalone_loader_path(line)
+            {
+                flagged_lines.insert(idx + 1);
+            }
+        }
+
+        for line_no in flagged_lines {
+            violations.push(format!(
+                "{rel}:{line_no}: `host::source` 禁止反向依赖 `loader`"
+            ));
+        }
+    }
+
+    violations
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2063,5 +2709,207 @@ version = "0.1.3"
                 "非字符串 YAML 标量夹具 `{label}` 必须 fail-closed 报错，实际放行"
             );
         }
+    }
+
+    #[test]
+    fn workspace_module_boundary_guard_rejects_globs_and_allows_valid_patterns() {
+        // 1. 缺失/空目录必须 fail-closed
+        let empty = TempDir::new("ws-boundary-empty");
+        let empty_problems = check_workspace_module_boundaries(&empty.path);
+        assert!(
+            empty_problems.iter().any(|p| p.contains("fail closed")),
+            "缺失 crates/ 必须 fail-closed：{empty_problems:?}"
+        );
+
+        let empty_src = TempDir::new("ws-boundary-empty-src");
+        std::fs::create_dir_all(empty_src.path.join("crates/core/src")).unwrap();
+        let empty_src_problems = check_workspace_module_boundaries(&empty_src.path);
+        assert!(
+            empty_src_problems.iter().any(|p| p.contains("fail closed")),
+            "空 <crate>/src 必须 fail-closed：{empty_src_problems:?}"
+        );
+
+        // 2. 负例：工作区任意 crate 非测试模块的顶层通配符导入都必须被拦截
+        let bad_cases = [
+            (
+                "root-glob",
+                "crates/host/src/lib.rs",
+                "mod ffi_exports;\nuse ffi_exports::*;\n",
+            ),
+            (
+                "host-file-io-glob",
+                "crates/host/src/loader.rs",
+                "mod file_io;\nuse file_io::*;\n",
+            ),
+            (
+                "ffi_exports-glob",
+                "crates/host/src/ffi_exports.rs",
+                "use super::*;\n",
+            ),
+            (
+                "abi-submodule-braced-glob",
+                "crates/abi/src/sdk/registry.rs",
+                "use super::{A, *};\n",
+            ),
+            (
+                "core-pub-crate-glob",
+                "crates/core/src/foo.rs",
+                "pub(crate) use crate::*;\n",
+            ),
+            (
+                "inner-attr-then-glob",
+                "crates/abi/src/sdk.rs",
+                "#![allow(clippy::missing_const_for_thread_local)]\nuse super::*;\n",
+            ),
+            (
+                "attr-string-bracket-then-glob",
+                "crates/core/src/bar.rs",
+                "#![doc = \"contains ] bracket\"]\nuse crate::*;\n",
+            ),
+            (
+                "comment-after-use-glob",
+                "crates/core/src/baz.rs",
+                "#[allow(dead_code)]\nuse/*c*/super::*;\n",
+            ),
+            (
+                "bom-then-glob",
+                "crates/core/src/bom.rs",
+                "\u{FEFF}use super::*;\n",
+            ),
+            (
+                "shebang-then-glob",
+                "crates/core/src/shebang.rs",
+                "#!/usr/bin/env rust-script\nuse super::*;\n",
+            ),
+            (
+                "escaped-char-quote-before-glob",
+                "crates/core/src/ch.rs",
+                "const Q: char = '\\'';\nuse super::*;\n",
+            ),
+        ];
+        for (label, rel_path, content) in bad_cases {
+            let tmp = TempDir::new(label);
+            let target = tmp.path.join(rel_path);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(&target, content).unwrap();
+            let problems = check_workspace_module_boundaries(&tmp.path);
+            assert!(
+                problems.iter().any(|p| p.contains(rel_path)),
+                "负例 `{label}` 必须触发 `{rel_path}` 违规：{problems:?}"
+            );
+        }
+
+        // 3. 正例：跨 crate 显式导入、内联 mod tests / mod imp / mod windows、专用 *_tests.rs、注释与字符串字面量均放行
+        let good = TempDir::new("ws-boundary-good");
+        let host_src = good.path.join("crates/host/src");
+        let abi_src = good.path.join("crates/abi/src");
+        let cli_src = good.path.join("crates/cli/src");
+        std::fs::create_dir_all(host_src.join("loader")).unwrap();
+        std::fs::create_dir_all(abi_src.join("sdk")).unwrap();
+        std::fs::create_dir_all(&cli_src).unwrap();
+        std::fs::write(
+            host_src.join("lib.rs"),
+            "//! 注释里提到 use ffi_exports::*;\nmod ffi_exports;\nuse ffi_exports::{a, b};\n#[cfg(test)]\nmod tests;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            host_src.join("ffi_exports.rs"),
+            "// use super::*;\nuse super::{A, B};\nfn s() -> &'static str { \"use super::*; '{'\" }\nfn lt<'a>(x: &'a str) -> &'a str { x }\n#[cfg(test)]\nmod tests {\n    use super::*;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            host_src.join("dylib.rs"),
+            "#[cfg(windows)]\nmod imp {\n    use super::*;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(host_src.join("tests.rs"), "use super::*;\n").unwrap();
+        std::fs::write(host_src.join("observer_close_tests.rs"), "use super::*;\n").unwrap();
+        std::fs::write(
+            host_src.join("loader/test_hooks.rs"),
+            "use std::sync::Arc;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            abi_src.join("sdk/registry.rs"),
+            "#![allow(dead_code)]\nuse super::Json;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cli_src.join("service.rs"),
+            "#[cfg(windows)]\nmod windows {\n    use super::*;\n}\n",
+        )
+        .unwrap();
+        let good_problems = check_workspace_module_boundaries(&good.path);
+        assert!(
+            good_problems.is_empty(),
+            "正例不应产生任何违规：{good_problems:?}"
+        );
+    }
+
+    #[test]
+    fn host_source_loader_boundary_guard_enforces_unidirectional_boundary() {
+        // 1. 缺失 source.rs / source/ 目录必须 fail-closed
+        let empty = TempDir::new("source-loader-empty");
+        let empty_problems = check_host_source_loader_boundary(&empty.path);
+        assert!(
+            empty_problems.iter().any(|p| p.contains("fail closed")),
+            "缺失 source.rs / source/ 必须 fail-closed：{empty_problems:?}"
+        );
+
+        // 2. 正例：注释与字符串中提到 loader 应放行
+        let good = TempDir::new("source-loader-good");
+        let src_dir = good.path.join("crates/host/src");
+        std::fs::create_dir_all(src_dir.join("source")).unwrap();
+        std::fs::write(
+            src_dir.join("source.rs"),
+            "/// `crate::loader::LoaderConfig` 只出现在文档注释里。\npub mod disk;\npub fn note() -> &'static str { \"crate::loader::LOADER_ID\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src_dir.join("source/disk.rs"),
+            "// super::loader::Foo\npub struct DiskPluginSource;\n",
+        )
+        .unwrap();
+        let good_problems = check_host_source_loader_boundary(&good.path);
+        assert!(
+            good_problems.is_empty(),
+            "正例不应触发反向依赖违规：{good_problems:?}"
+        );
+
+        // 3. 负例：顶层 use crate::loader::... 必须被拦截
+        let bad_use = TempDir::new("source-loader-bad-use");
+        let bad_use_dir = bad_use.path.join("crates/host/src");
+        std::fs::create_dir_all(bad_use_dir.join("source")).unwrap();
+        std::fs::write(bad_use_dir.join("source.rs"), "pub mod disk;\n").unwrap();
+        std::fs::write(
+            bad_use_dir.join("source/disk.rs"),
+            "use crate::loader::LoaderConfig;\n",
+        )
+        .unwrap();
+        let bad_use_problems = check_host_source_loader_boundary(&bad_use.path);
+        assert!(
+            bad_use_problems
+                .iter()
+                .any(|p| p.contains("crates/host/src/source/disk.rs:1:")),
+            "use crate::loader 必须被拦截：{bad_use_problems:?}"
+        );
+
+        // 4. 负例：函数体内联路径引用 crate::loader::... 必须被拦截
+        let bad_inline = TempDir::new("source-loader-bad-inline");
+        let bad_inline_dir = bad_inline.path.join("crates/host/src");
+        std::fs::create_dir_all(bad_inline_dir.join("source")).unwrap();
+        std::fs::write(
+            bad_inline_dir.join("source.rs"),
+            "pub fn leak() -> &'static str {\n    crate::loader::LOADER_ID\n}\n",
+        )
+        .unwrap();
+        std::fs::write(bad_inline_dir.join("source/disk.rs"), "pub struct S;\n").unwrap();
+        let bad_inline_problems = check_host_source_loader_boundary(&bad_inline.path);
+        assert!(
+            bad_inline_problems
+                .iter()
+                .any(|p| p.contains("crates/host/src/source.rs:2:")),
+            "内联 crate::loader 引用必须被拦截：{bad_inline_problems:?}"
+        );
     }
 }

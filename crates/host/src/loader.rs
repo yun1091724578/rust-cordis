@@ -22,11 +22,13 @@ use crate::patch::{
     parse_patches_with_startup, Entry, PatchOwners, StartupNode,
 };
 use crate::plan::PlanEntrySpec;
-use crate::source::{PluginSourcePolicy, SourceAdmission};
+pub use crate::source::{
+    DiskPluginSource, LoadFailure, LoadedFile, PluginSource, PolicyPluginSource,
+};
 use crate::{
-    mount_with_label, resolve_plugin_path, set_dispatch_policy_for, set_host_limits_for,
-    stage_plugin, startup_policy_for, DispatchPolicy, FailureCategory, FailureDisposition,
-    HostLimits, LoadedPlugin, RowStartup, StagedFile, StartupPolicy,
+    mount_with_label, set_dispatch_policy_for, set_host_limits_for, stage_plugin,
+    startup_policy_for, DispatchPolicy, FailureCategory, FailureDisposition, HostLimits,
+    LoadedPlugin, RowStartup, StagedFile, StartupPolicy,
 };
 use cordis_core::{
     equal_except_volatile, split_path, values_at, BoxFuture, Call, CloseReport, CloseStatus,
@@ -41,6 +43,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
+
+#[cfg(test)]
+use test_hooks::{AdoptHooks, BlockGate, HookPoint, StagedOpenHook, TestGate};
 
 pub const LOADER_ID: &str = "cordis:include";
 
@@ -307,8 +312,19 @@ struct Mounted {
     file_source: bool,
 }
 
+mod diff;
+use diff::{
+    assign_issue_keys, collect_subtree_labels, desired_rows, diff_rows, find_by_label,
+    stable_label, Desired, DesiredIssueKind, FlatRow, ScopeInput,
+};
+pub use diff::{labeled_entries, Action, LabeledEntry, ReconcileOutcome};
 mod file_io;
-use file_io::*;
+#[cfg(test)]
+use file_io::write_atomically;
+use file_io::{
+    append_atomically, config_fingerprint, fingerprint, read_settled_with,
+    write_atomically_if_unchanged,
+};
 
 /// 一行未就绪（Pending）的诊断。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -316,40 +332,6 @@ pub struct PendingRow {
     pub label: String,
     pub plugin: String,
     pub missing: Vec<cordis_core::PendingInject>,
-}
-
-/// 带故障分类的装载失败（供 [`PluginSource::load_classified`] 与装载器按类别独立处置）。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LoadFailure {
-    pub category: FailureCategory,
-    pub message: String,
-}
-
-impl LoadFailure {
-    pub fn new(category: FailureCategory, message: impl Into<String>) -> Self {
-        Self {
-            category,
-            message: message.into(),
-        }
-    }
-
-    pub fn runtime(message: impl Into<String>) -> Self {
-        Self::new(FailureCategory::RuntimeUnavailable, message)
-    }
-
-    pub fn source(message: impl Into<String>) -> Self {
-        Self::new(FailureCategory::Source, message)
-    }
-
-    pub fn integrity(message: impl Into<String>) -> Self {
-        Self::new(FailureCategory::Integrity, message)
-    }
-}
-
-impl std::fmt::Display for LoadFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
 }
 
 /// 一条结构化的已知失败行记录（供 `loader.report`、启动策略审计与下游 Pending 关联使用）。
@@ -501,85 +483,6 @@ fn same_realm_visibility(
         .or_else(|| consumer.get(provided_key))
         .copied();
     u_realm == c_realm
-}
-
-/// 一次对账的产物（M4-2 的 `SyncOutcome` 在 M4-3 长成了动作表）。
-///
-/// 每个字段都是**行标**列表：谁被挂了、谁被卸了、谁被换了实例、谁的配置被推进了、
-/// 谁的 volatile 值被原地提交了、谁被监听者短路了、谁的更新被否决了、谁失败了。
-/// `report.reconcile`（M4-6）就读它。
-#[derive(Debug, Default, Clone)]
-pub struct ReconcileOutcome {
-    /// 本次**新**挂上的行（按期望态顺序）。
-    pub mounted: Vec<String>,
-    /// 本次卸下的行（按字典序，便于断言）。
-    pub disposed: Vec<String>,
-    /// 换实例的行（`name`/`inject`/`isolate`/`intercept` 或祖先隔离域变了）。
-    pub replaced: Vec<String>,
-    /// 只推进配置、没有重挂的行。
-    pub updated: Vec<String>,
-    /// **只差 volatile 字段**的行：值原地提交，实例没动（M4-5）。
-    pub volatile: Vec<String>,
-    /// 动作被 `loader/patch-context` 的监听者短路（尾链没跑到）。
-    ///
-    /// 只有 `Mount`/`Update` 会落在这里：它们的短路等于"什么都没发生"。`Replace` 的
-    /// 短路意味着**旧实例已经卸下**（先卸后装），所以它进 [`Self::failures`]（O5b）。
-    pub skipped: Vec<String>,
-    /// `internal/update` 被否决（`UpdateOutcome::Vetoed`）⇒ 内存里记着、实例上没落地。
-    pub lagging: Vec<String>,
-    /// 逐行失败消息（`<label>: <原因>`，与装载失败通道同格式）。
-    ///
-    /// `Replace` 的失败分两档，文案必须能区分开（O5b）：
-    /// - **artifact 预检失败**（O5b-2：写错 `name` / artifact 缺失、stage/open/ping 报错）⇒
-    ///   拆卸根本没发生，文案写"保留当前实例"；
-    /// - 预检通过之后（`apply` 失败 / 被 `loader/patch-context` 短路）⇒ 旧实例已经卸下、
-    ///   不回滚，文案写明"旧实例已卸下"。
-    ///
-    /// 后者与 HMR 路径上"保留当前实例"的错误文案含义正好相反，所以措辞不能共用。
-    pub failures: Vec<String>,
-}
-
-impl ReconcileOutcome {
-    /// 真的下手了几件事（日志与 `report.reconcile.applied` 用它）。
-    pub fn applied(&self) -> usize {
-        self.mounted.len()
-            + self.disposed.len()
-            + self.replaced.len()
-            + self.updated.len()
-            + self.volatile.len()
-    }
-
-    /// 什么都没发生（相等 ⇒ 空计划）。
-    pub fn is_noop(&self) -> bool {
-        self.applied() == 0
-            && self.skipped.is_empty()
-            && self.lagging.is_empty()
-            && self.failures.is_empty()
-    }
-}
-
-/// 对账的**动作表**（M4-3 规格 3）：期望态与现状之差。
-///
-/// 相等 ⇒ 不产生动作（没有 `Keep`：计划里只列"要动手的事"）。
-#[derive(Debug, Clone, PartialEq)]
-pub enum Action {
-    /// 期望态里有、装载表里没有。
-    Mount(String),
-    /// 装载表里有、期望态里没有（移除 / 被禁用 / 决策失败）。
-    Dispose(String),
-    /// 只有 `config` 变了：`fiber.update(config, no_save=true)`，不重挂。
-    Update { label: String, config: Config },
-    /// **只差 volatile 路径**（M4-5）：把新值原地提交进引用，**不重挂**、
-    /// 不发 `loader/partial-dispose`、不走 `loader/patch-context`。
-    ///
-    /// 之所以是独立动作而不是 `Update` 的一个标志：它对上层是**另一种事**
-    /// （实例继续活着），报告与测试都要看得见这个区别。
-    Volatile { label: String, config: Config },
-    /// 身份或上下文变了（`name`/`inject`/`isolate`/`intercept`）：先预检、再卸、再装。
-    ///
-    /// 顺序是**决策 → 前移预检 → 拆卸 → 挂载**（O5b-2）：artifact 的 stage/open/ping
-    /// 在旧实例还活着时跑完，预检失败就不拆（旧实例继续服务），预检通过才先卸后装。
-    Replace(String),
 }
 
 /// `loader/patch-context` 尾链的执行结果（**以尾链是否真的跑过为准**）。
@@ -757,18 +660,6 @@ enum StaleRebuild {
     Queued,
     /// 这一轮拿不到可驱动的候选：附带的说明要进 `failures`（不得静默）。
     Stopped(String),
-}
-
-/// 一行**派生挂载上下文的输入**：链上每层的 label + `isolate`/`intercept` 声明。
-///
-/// 它就是"挂载上下文"这个函数的自变量：只要它变了，行的 ctx 原型链就变了，
-/// 已挂的实例必须换（本仓 `Replace` 的判据之一）。祖先的 `config`/`disabled`
-/// **不在**这里——前者是子条目列表（对子行无影响），后者会以 Mount/Dispose 的形式出现在 diff 里。
-#[derive(Debug, Clone, PartialEq)]
-struct ScopeInput {
-    label: String,
-    isolate: Option<Config>,
-    intercept: Option<Config>,
 }
 
 /// 行级生命周期唯一真源状态机（单把 `LoaderState::rows` 锁原子跃迁）。
@@ -1019,181 +910,6 @@ pub struct LoaderState {
     /// `#[cfg(test)]`：过期候选按磁盘重建的次数（断言"有限重试"用）。
     #[cfg(test)]
     stale_rebuilds: AtomicU64,
-}
-
-/// 一次对账的**推进点**上的测试闸门（`#[cfg(test)]`）。
-///
-/// 每个点是独立的 `Option<Arc<TestGate>>`：测试装一个、用一次、再
-/// [`LoaderState::clear_hooks`] 摘掉，后续轮次不会被同一个闸门绊住。
-#[cfg(test)]
-#[derive(Default)]
-struct AdoptHooks {
-    /// `reload` 解析完成之后（还没预检、没登记）。
-    after_parse: Mutex<Option<Arc<TestGate>>>,
-    /// `reconcile_once_inner` 的预检之后、采纳之前（已持 `mutation`）。
-    before_adopt: Mutex<Option<Arc<TestGate>>>,
-    /// `adopt` 的 `config_gate` 段内：校验通过、写树之前（**持闸门、同步**）。
-    inside_gate: Mutex<Option<Arc<BlockGate>>>,
-    /// `ReconcileDriver::drop` 里：候选已回填、单飞位**还没**放开（**同步回调**）。
-    ///
-    /// 这个瞬间就是"回填 → 清位"的两条指令之间：此刻登记的更新候选，它的
-    /// `drive_pending` 仍会读到 `true` 而返回 `None`。回调而不是闸门：`Drop` 不能
-    /// await，而阻塞一个 worker 会连带卡住 timer driver。
-    before_release_flight: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// 提交观察者**已进入**的到达信号（每实例一份 `Semaphore`，不是闸门）。
-    ///
-    /// 观察者不在这里停：报到后继续去取 `config_gate`。测试用它把"回写任务真的跑到
-    /// 观察者里了"变成一个可观测的前提——否则"回写还没完成"只能靠墙钟猜，慢 CI 上
-    /// "任务还没被调度"会被误读成"被闸门挡住了"（假绿）。
-    commit_entered: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
-    /// `reload_one` 里**暂存之后、打开暂存副本之前**（O9）。
-    ///
-    /// 回调而不是闸门：这个瞬间没有 `.await` 点（持着 `mutation`、流水线是同步的），
-    /// 而测试要做的动作（用别的字节覆盖 `.rN`）本身也是同步的。回调在 `open_staged_verified`
-    /// 之前**就地**执行，于是"校验的到底是哪个字节"变成一个确定性的断言，而不是
-    /// 靠 sleep 去赌竞态窗口。
-    before_staged_open: Mutex<Option<StagedOpenHook>>,
-}
-
-/// 暂存副本落地之后、被打开之前的同步回调（O9，`#[cfg(test)]`）。
-#[cfg(test)]
-type StagedOpenHook = Arc<dyn Fn(&Path) + Send + Sync>;
-
-#[cfg(test)]
-impl AdoptHooks {
-    async fn pass_after_parse(&self) {
-        let gate = self.after_parse.lock().unwrap().clone();
-        if let Some(gate) = gate {
-            gate.pass().await;
-        }
-    }
-
-    async fn pass_before_adopt(&self) {
-        let gate = self.before_adopt.lock().unwrap().clone();
-        if let Some(gate) = gate {
-            gate.pass().await;
-        }
-    }
-
-    /// 同步版：`adopt` 的 `config_gate` 段里没有 `.await` 点可用，只能用阻塞闸门。
-    fn pass_inside_gate(&self) {
-        let gate = self.inside_gate.lock().unwrap().clone();
-        if let Some(gate) = gate {
-            gate.pass();
-        }
-    }
-
-    /// 同步版：`Drop` 里没有 `.await` 点可用；也**不能阻塞**——堵住一个 runtime worker
-    /// 会把 timer driver 一起卡住（同 runtime 里的 `sleep` 再也不推进）。
-    fn pass_before_release_flight(&self) {
-        let hook = self.before_release_flight.lock().unwrap().clone();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
-    /// 同步版：提交观察者入口报到（只给许可、不阻塞）。
-    fn pass_commit_entered(&self) {
-        let signal = self.commit_entered.lock().unwrap().clone();
-        if let Some(signal) = signal {
-            signal.add_permits(1);
-        }
-    }
-
-    /// 同步版：暂存副本已落地、还没被打开（O9）。回调拿到的是**那个** `.rN` 路径。
-    fn pass_before_staged_open(&self, staged: &Path) {
-        let hook = self.before_staged_open.lock().unwrap().clone();
-        if let Some(hook) = hook {
-            hook(staged);
-        }
-    }
-}
-
-/// 一进一出的测试闸门：`pass()` 到达并等放行；测试侧 `wait_arrived()` + `release()`。
-///
-/// 两个 `Semaphore` 而不是 `Notify`：`add_permits` 会**记住**许可，于是
-/// "先放行后到达"也不会丢信号（`Notify::notify_waiters` 会）。
-#[cfg(test)]
-struct TestGate {
-    arrived: tokio::sync::Semaphore,
-    released: tokio::sync::Semaphore,
-}
-
-#[cfg(test)]
-impl TestGate {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            arrived: tokio::sync::Semaphore::new(0),
-            released: tokio::sync::Semaphore::new(0),
-        })
-    }
-
-    async fn pass(&self) {
-        self.arrived.add_permits(1);
-        let permit = self.released.acquire().await.expect("闸门未关闭");
-        permit.forget();
-    }
-
-    async fn wait_arrived(&self) {
-        let permit = self.arrived.acquire().await.expect("闸门未关闭");
-        permit.forget();
-    }
-
-    fn release(&self) {
-        self.released.add_permits(1);
-    }
-}
-
-/// [`LoaderState::install_hook`] 能装的推进点（`#[cfg(test)]`）。
-#[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-enum HookPoint {
-    AfterParse,
-    BeforeAdopt,
-    /// `adopt` 的 `config_gate` 段内：**校验通过、写树之前**（持闸门、同步）。
-    InsideAdoptGate,
-}
-
-/// **阻塞式**测试闸门：给"持 `config_gate`、不含 `.await`"的同步临界区用。
-///
-/// [`TestGate`] 只能在 `.await` 点停住；而 TOCTOU 的窗口（校验返回 → 写树）里没有
-/// await 点，要在其中停住只能用阻塞原语：到达信号仍走 `Semaphore`（非阻塞，测试侧
-/// 照旧 `.await`），放行则用 `Condvar` 唤醒被阻塞的工作线程。
-#[cfg(test)]
-struct BlockGate {
-    arrived: tokio::sync::Semaphore,
-    released: std::sync::Mutex<bool>,
-    cond: std::sync::Condvar,
-}
-
-#[cfg(test)]
-impl BlockGate {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            arrived: tokio::sync::Semaphore::new(0),
-            released: std::sync::Mutex::new(false),
-            cond: std::sync::Condvar::new(),
-        })
-    }
-
-    /// 同步侧：报到后阻塞，直到测试放行（`release` 会记住已放行）。
-    fn pass(&self) {
-        self.arrived.add_permits(1);
-        let mut open = self.released.lock().unwrap();
-        while !*open {
-            open = self.cond.wait(open).unwrap();
-        }
-    }
-
-    async fn wait_arrived(&self) {
-        let permit = self.arrived.acquire().await.expect("闸门未关闭");
-        permit.forget();
-    }
-
-    fn release(&self) {
-        *self.released.lock().unwrap() = true;
-        self.cond.notify_all();
-    }
 }
 
 /// 对账驱动者的取消安全闸门。
@@ -2411,12 +2127,10 @@ impl LoaderState {
     /// - `preflight`：最近一次**声明预检**的分类结论（O7）。它明确标注
     ///   `scope=declaration` / `runtimeVerified=false` / `realmModel=notModeled`，
     ///   并用 `skipped=true` 表达"整次预检被跳过"：
-    ///   [ADR 0007] 的立场是声明检查不做运行时保证，这里不出现"已绑定/已满足"的口径。
+    ///   版本字段只做诊断、不做运行时保证，这里不出现"已绑定/已满足"的口径。
     ///
     /// 预检结论只描述**已采纳**的那棵树：被 `adopt` 拒绝的候选不会覆盖它，
     /// 于是 `preflight` 与 `mounted` / `disabled` 永远描述同一棵树。
-    ///
-    /// [ADR 0007]: ../../docs/adr/0007-version-is-diagnostic-only.md
     pub fn report(&self) -> serde_json::Value {
         let outcome = self.last.lock().unwrap().clone().unwrap_or_default();
         let (declared, supported) = self.volatile_summary();
@@ -3807,59 +3521,7 @@ impl LoaderState {
     /// 现状 vs 期望态 ⇒ 动作表。
     fn diff(&self, desired: &[FlatRow]) -> Vec<Action> {
         let rows = self.rows.lock().unwrap();
-        let wanted: HashSet<&str> = desired.iter().map(|row| row.label.as_str()).collect();
-        let mut removed: Vec<String> = rows
-            .iter()
-            .filter(|(label, slot)| {
-                matches!(slot, RowSlot::Mounted(_)) && !wanted.contains(label.as_str())
-            })
-            .map(|(label, _)| label.clone())
-            .collect();
-        removed.sort();
-        let mut actions: Vec<Action> = removed.into_iter().map(Action::Dispose).collect();
-        for row in desired {
-            let record = match rows.get(&row.label) {
-                Some(RowSlot::Mounted(record)) => record,
-                Some(RowSlot::SelfDisposing { .. }) => continue,
-                _ => {
-                    actions.push(Action::Mount(row.label.clone()));
-                    continue;
-                }
-            };
-            let config = row.entry.config.clone().unwrap_or(Config::Null);
-            if record.scope_inputs != row.scope_inputs
-                || record.declared.name != row.entry.name
-                || record.declared.inject != row.entry.inject
-                || record.declared.isolate != row.entry.isolate
-                || record.declared.intercept != row.entry.intercept
-            {
-                // 身份或上下文变了：本仓走 replace（正确性超集；上游不重挂，附录 A）。
-                actions.push(Action::Replace(row.label.clone()));
-            } else if record.config != config {
-                // M4-5：**只差 volatile 路径** ⇒ 原地提交，不重挂。
-                //
-                // 这里的比较用**原始**配置（对应上游 `equalExceptVolatile(legacy.config,
-                // this.options.config, schema)`）：声明是唯一依据——没声明的插件永远走
-                // 普通更新。`!!js` 与默认值带来的差别留到执行期的"候选比较"再判。
-                let volatile_only = record.volatile.as_ref().is_some_and(|paths| {
-                    let segments: Vec<Vec<String>> =
-                        paths.iter().map(|path| split_path(path)).collect();
-                    equal_except_volatile(&record.config, &config, &segments)
-                });
-                if volatile_only {
-                    actions.push(Action::Volatile {
-                        label: row.label.clone(),
-                        config,
-                    });
-                } else {
-                    actions.push(Action::Update {
-                        label: row.label.clone(),
-                        config,
-                    });
-                }
-            }
-        }
-        actions
+        diff_rows(&rows, desired)
     }
 
     /// 发 `loader/partial-dispose`（`emit`，不阻塞）：监听者用来做可视化/清缓存。
@@ -4531,462 +4193,11 @@ pub fn loader() -> Arc<dyn Plugin> {
     })
 }
 
-/// 一次成功装载的产物（[`PluginSource`] 的返回）。
-pub struct LoadedFile {
-    pub plugin: Arc<dyn Plugin>,
-    /// 用户提供的插件文件（HMR 指纹用；假实现可以给一个假路径）。
-    pub source: PathBuf,
-    /// 实际加载的副本（staged `.rN`；假实现同 `source`）。
-    pub staged: PathBuf,
-    pub fingerprint: Option<(u64, u64)>,
-}
-
-/// "一行配置 → 一个可用插件实例"这条链的抽象（M4-1 的 seam）。
-///
-/// 真实实现是磁盘上的动态库（resolve → stage → open → ping，见 [`DiskPluginSource`]）；
-/// 测试用假实现直接给 `Arc<dyn Plugin>`——于是隔离域、intercept、label 稳定化
-/// 这些**装载层语义**都能在没有动态库的情况下端到端测试。
-pub trait PluginSource: Send + Sync {
-    fn load(
-        &self,
-        entry: &Entry,
-        search: &[PathBuf],
-        revision: u64,
-    ) -> std::result::Result<LoadedFile, String>;
-
-    /// P1-1：尝试从来源自带的清单（sidecar manifest）收集依赖声明。
-    ///
-    /// **缺省返回 `Ok(None)`**：不发布清单的来源（假源、内置插件）不参与依赖预检。
-    /// 装载器只把这里返回的 `Some` 转成 [`crate::plan::PlanEntry`] 并在挂载前求解；
-    /// 它**不是**运行时注入，也不证明插件真的提供了这些服务。
-    ///
-    /// 准入判定**先于**清单结论：既没有显式来源策略、也没开开发模式时，凡是要读
-    /// sidecar 的预检都会以「未配置插件来源策略」失败——manifest 无效/不合法都轮不到报。
-    fn plan_entry(
-        &self,
-        _entry: &Entry,
-        _search: &[PathBuf],
-    ) -> std::result::Result<Option<PlanEntrySpec>, String> {
-        Ok(None)
-    }
-
-    /// O9：**这个来源对象**的准入结论。
-    ///
-    /// 缺省是 [`SourceAdmission::fallback`]——逐字等于今天的进程级语义，
-    /// 所以既有实现（含测试里的假源）零改动、行为零变化。想要局部策略就把来源
-    /// 包进 [`PolicyPluginSource`]：策略跟着对象走，而不是跟着全局量走。
-    fn admission(&self) -> SourceAdmission {
-        SourceAdmission::fallback()
-    }
-
-    /// O9：用**调用方给定的**准入结论装载。
-    ///
-    /// 为什么必须有它：`load` 里读的是 `self.admission()`，而包装层的 `self` 是
-    /// **内层对象**——策略传不下去。`PolicyPluginSource` 因此调这一条，把
-    /// 自己的结论显式交进来。
-    ///
-    /// **缺省实现忽略参数、逐字等于 [`Self::load`]**：不读全局量的来源（测试假源、
-    /// 内置插件）的准入结论本来就与参数无关，所以行为不变。
-    ///
-    /// # 实现要求
-    /// 1. **`load` 会读全局准入的实现必须同时覆写本方法**，并使用**传入的**
-    ///    `admission`（而不是自己再读一次 `self.admission()` / 进程级全局）。否则
-    ///    包装层、探测（[`crate::probe_capabilities`]）与热重载交进来的结论都会被丢掉，
-    ///    同一次操作里"校验按局部策略、打开按全局"又变回两份快照。
-    /// 2. **调用方显式传入的结论优先于来源自身的声明**：`load` 传的是
-    ///    `self.admission()`；包装层转发的是**外层**的。嵌套包装时最外层的显式
-    ///    声明有效，内层不得用自己的结论覆盖它。
-    fn load_admitted(
-        &self,
-        entry: &Entry,
-        search: &[PathBuf],
-        revision: u64,
-        _admission: &SourceAdmission,
-    ) -> std::result::Result<LoadedFile, String> {
-        self.load(entry, search, revision)
-    }
-
-    /// 带故障分类的装载入口：默认把 [`Self::load_admitted`] 的错误归类为
-    /// [`FailureCategory::RuntimeUnavailable`]。
-    ///
-    /// [`DiskPluginSource`] 与 [`PolicyPluginSource`] 覆写本方法以保留精确的
-    /// `Source` / `Integrity` / `RuntimeUnavailable` 分类。
-    fn load_classified(
-        &self,
-        entry: &Entry,
-        search: &[PathBuf],
-        revision: u64,
-        admission: &SourceAdmission,
-    ) -> std::result::Result<LoadedFile, LoadFailure> {
-        self.load_admitted(entry, search, revision, admission)
-            .map_err(LoadFailure::runtime)
-    }
-
-    /// O9：`plan_entry` 的准入版本，语义与 [`Self::load_admitted`] 相同。
-    ///
-    /// 依赖声明也要过**同一个**准入结论：否则包装源会一边用局部策略装载、
-    /// 一边用别的结论做依赖预检。
-    ///
-    /// # 实现要求
-    /// 与 [`Self::load_admitted`] 的两条一致：`plan_entry` 里会读全局准入的实现
-    /// 必须覆写本方法并用传入的 `admission`；调用方显式传入的结论优先于来源自身的
-    /// 声明。`plan_entry` 与 `load` 必须**同源**，否则"预检通过、装载被拒"（或反之）
-    /// 会变成配置层面的谜题。
-    ///
-    /// 准入判定同样**先于**清单结论：既没有显式来源策略、也没开开发模式时，凡是要读
-    /// sidecar 的预检都会以「未配置插件来源策略」失败——manifest 无效/不合法都轮不到报。
-    fn plan_entry_admitted(
-        &self,
-        entry: &Entry,
-        search: &[PathBuf],
-        _admission: &SourceAdmission,
-    ) -> std::result::Result<Option<PlanEntrySpec>, String> {
-        self.plan_entry(entry, search)
-    }
-
-    /// 带故障分类的依赖声明读取入口：默认将 [`Self::plan_entry_admitted`] 的错误归类为
-    /// [`FailureCategory::RuntimeUnavailable`]。
-    ///
-    /// [`DiskPluginSource`] 与 [`PolicyPluginSource`] 覆写本方法以保留精确的
-    /// `Source` / `Integrity` / `RuntimeUnavailable` 分类，使 `strict_sidecars = true`
-    /// 依赖预检与行级 `Optional` 及 [`StartupPolicy`] 的独立处置开关保持一致。
-    fn plan_entry_classified(
-        &self,
-        entry: &Entry,
-        search: &[PathBuf],
-        admission: &SourceAdmission,
-    ) -> std::result::Result<Option<PlanEntrySpec>, LoadFailure> {
-        self.plan_entry_admitted(entry, search, admission)
-            .map_err(LoadFailure::runtime)
-    }
-}
-
-/// 给一个来源对象套上**局部准入结论**（O9）。
-///
-/// # 为什么是包装而不是配置项
-/// 策略必须跟着**来源对象**走：`PluginSource::load` 的签名里没有 `ctx`，来源本来就
-/// 不知道自己在哪个 App 里；而给 `LoaderConfig` 加字段会破坏所有既有字面量构造。
-/// 包装层两头都躲开了：`load` / `plan_entry` 转发时把自己的结论经
-/// [`PluginSource::load_admitted`] / [`PluginSource::plan_entry_admitted`] 交给内层，
-/// 并覆写 [`PluginSource::admission`] 让装载器（`reload_one`、探测）看到同一份结论。
-///
-/// # 三条硬语义（见 [`SourceAdmission`]）
-/// - [`Self::strict`]：显式严格，**忽略**进程级开发标志；
-/// - [`Self::dev_unverified`]：只对这个来源放行，**不写**全局标志；
-/// - 没有包装的来源仍然是 fallback，逐字等于今天的全局语义。
-///
-/// # 覆盖面
-/// 包装只对**覆写了 `*_admitted`** 的来源有效。只实现 `load` / `plan_entry`
-/// 且自己读进程级全局的第三方来源，包装层收紧不了它——转发进去的结论会被它
-/// 忽略，`admission()` 也只是多摆一个没人看的声明。
-pub struct PolicyPluginSource {
-    inner: Arc<dyn PluginSource>,
-    admission: SourceAdmission,
-}
-
-impl PolicyPluginSource {
-    /// 显式严格：artifact 必须过这份 allow-list，全局开发标志不得放宽它。
-    pub fn strict(
-        inner: Arc<dyn PluginSource>,
-        policy: impl Into<Arc<PluginSourcePolicy>>,
-    ) -> Self {
-        Self {
-            inner,
-            admission: SourceAdmission::strict(policy),
-        }
-    }
-
-    /// 显式开发放行：只对这个来源跳过校验，不碰进程级标志。
-    pub fn dev_unverified(inner: Arc<dyn PluginSource>) -> Self {
-        Self {
-            inner,
-            admission: SourceAdmission::dev_unverified(),
-        }
-    }
-}
-
-impl PluginSource for PolicyPluginSource {
-    fn load(
-        &self,
-        entry: &Entry,
-        search: &[PathBuf],
-        revision: u64,
-    ) -> std::result::Result<LoadedFile, String> {
-        self.load_admitted(entry, search, revision, &self.admission)
-    }
-
-    fn load_admitted(
-        &self,
-        entry: &Entry,
-        search: &[PathBuf],
-        revision: u64,
-        admission: &SourceAdmission,
-    ) -> std::result::Result<LoadedFile, String> {
-        // 谁发起这次调用、谁的结论说了算：`load` 传的是自己的，外层包装转发的是
-        // 外层的。这一层不再拿自己的覆盖它——嵌套包装时最外层的显式声明有效。
-        self.inner.load_admitted(entry, search, revision, admission)
-    }
-
-    fn load_classified(
-        &self,
-        entry: &Entry,
-        search: &[PathBuf],
-        revision: u64,
-        admission: &SourceAdmission,
-    ) -> std::result::Result<LoadedFile, LoadFailure> {
-        self.inner
-            .load_classified(entry, search, revision, admission)
-    }
-
-    fn plan_entry(
-        &self,
-        entry: &Entry,
-        search: &[PathBuf],
-    ) -> std::result::Result<Option<PlanEntrySpec>, String> {
-        self.plan_entry_admitted(entry, search, &self.admission)
-    }
-
-    fn plan_entry_admitted(
-        &self,
-        entry: &Entry,
-        search: &[PathBuf],
-        admission: &SourceAdmission,
-    ) -> std::result::Result<Option<PlanEntrySpec>, String> {
-        self.inner.plan_entry_admitted(entry, search, admission)
-    }
-
-    fn plan_entry_classified(
-        &self,
-        entry: &Entry,
-        search: &[PathBuf],
-        admission: &SourceAdmission,
-    ) -> std::result::Result<Option<PlanEntrySpec>, LoadFailure> {
-        self.inner.plan_entry_classified(entry, search, admission)
-    }
-
-    fn admission(&self) -> SourceAdmission {
-        self.admission.clone()
-    }
-}
-
-/// 真实实现：磁盘上的动态库。预检（ABI 版本、结构尺寸、入口可调用性）全在
-/// 动到正在跑的实例之前完成。来源带策略（缺省回落到进程级
-/// [`crate::source::active_policy`]）时，artifact 还要先通过 sidecar manifest +
-/// allow-list 校验才会被暂存。
-pub struct DiskPluginSource;
-
-impl DiskPluginSource {
-    /// 装载流水线：准入结论由调用方给定。
-    ///
-    /// 单独抽出来是因为包装层（[`PolicyPluginSource`]）必须能把**自己的**结论交给
-    /// 它——`PluginSource::load` 里的 `self` 在内层对象上，读不到外层的策略。
-    fn load_with(
-        &self,
-        entry: &Entry,
-        search: &[PathBuf],
-        revision: u64,
-        admission: &SourceAdmission,
-    ) -> std::result::Result<LoadedFile, String> {
-        self.load_with_classified(entry, search, revision, admission)
-            .map_err(|err| err.message)
-    }
-
-    fn load_with_classified(
-        &self,
-        entry: &Entry,
-        search: &[PathBuf],
-        revision: u64,
-        admission: &SourceAdmission,
-    ) -> std::result::Result<LoadedFile, LoadFailure> {
-        let path = resolve_plugin_path(&entry.name, search)
-            .map_err(|err| LoadFailure::runtime(err.to_string()))?;
-        // P0-1a：有生效的来源策略时，**暂存之前**先验 sidecar manifest 与
-        // allow-list。这样未登记 / 被篡改的 artifact 不会产生暂存副本，更不会
-        // 走到 `LoadLibrary`/`dlopen`。
-        //
-        // O9：结论来自来源对象本身（裸源 ⇒ fallback ⇒ 读进程级全局，行为不变）；
-        // 包在 `PolicyPluginSource` 里时则是**这个来源**自己的策略，且只读这一次
-        // ——暂存与二次校验共用同一份快照。
-        let active_policy = admission.resolve().map_err(LoadFailure::source)?;
-        if let Some(policy) = &active_policy {
-            policy
-                .verify_classified(&path)
-                .map_err(|err| LoadFailure::new(err.category, err.message))?;
-        }
-        let source_fingerprint = fingerprint(&path);
-        let staged =
-            stage_plugin(&path, revision).map_err(|err| LoadFailure::runtime(err.to_string()))?;
-        // 二次校验 + 暂存副本 hash：防的是 verify 与 stage 之间的替换窗口。
-        let opened = match &active_policy {
-            Some(policy) => LoadedPlugin::open_staged_verified_classified(&path, &staged, policy),
-            None => LoadedPlugin::open_staged_classified(&staged),
-        };
-        let plugin = match opened {
-            Ok(plugin) => plugin,
-            Err(err) => {
-                // 打不开的副本永远不会被认领（与 `reload_one` 的预检失败分支同口径）：
-                // 立刻销账并删除，否则每次坏 artifact 都在泄漏台账里留下一个 `.rN`
-                // （`stagedLeaked` 只增不减）——预检失败必须零副作用。
-                drop(StagedFile::new(&staged));
-                return Err(LoadFailure::new(err.category, err.message));
-            }
-        };
-        // 预检：ABI 版本、结构尺寸、插件入口可调用性，全在动到正在跑的实例之前完成。
-        // （探活失败时 `plugin` 在此 drop：先 FreeLibrary、后删暂存文件——不会泄漏。）
-        if !plugin.ping() {
-            return Err(LoadFailure::runtime(
-                "ABI 探活失败（版本不匹配，或入口无法调用）",
-            ));
-        }
-        Ok(LoadedFile {
-            plugin: Arc::new(plugin),
-            source: path,
-            staged,
-            fingerprint: source_fingerprint,
-        })
-    }
-
-    /// 依赖声明的准入版本（见 [`Self::load_with`]）。
-    ///
-    /// 与 [`PluginSource::load`] 共用 [`crate::resolve_plugin_path`]，只读 sidecar
-    /// manifest，不暂存、不打开动态库。
-    ///
-    /// 找不到 artifact 时返回 `Ok(None)`：没有 artifact 就不可能有 sidecar，
-    /// 这里不该替换 `load` 的逐行错误（`strict=false` 的降级语义保持不变）。
-    fn plan_entry_with(
-        &self,
-        entry: &Entry,
-        search: &[PathBuf],
-        admission: &SourceAdmission,
-    ) -> std::result::Result<Option<PlanEntrySpec>, String> {
-        self.plan_entry_with_classified(entry, search, admission)
-            .map_err(|err| err.message)
-    }
-
-    fn plan_entry_with_classified(
-        &self,
-        entry: &Entry,
-        search: &[PathBuf],
-        admission: &SourceAdmission,
-    ) -> std::result::Result<Option<PlanEntrySpec>, LoadFailure> {
-        let Ok(path) = resolve_plugin_path(&entry.name, search) else {
-            return Ok(None);
-        };
-        let manifest_path = crate::source::manifest_path(&path);
-        if !manifest_path.is_file() {
-            return Ok(None);
-        }
-        // O9：**先解析准入结论，再读 sidecar**。同一条配置在两个环境里必须给出同一个
-        // 首错——"未配置策略 / 被策略拒绝"优先于"manifest 无效"，否则运维看到的
-        // 究竟是"准入没配"还是"发布方写坏了清单"，会随机器漂移。
-        //
-        // 与 [`Self::load_with`] 共用**同一个读口**（同一份 `SourceAdmission`），
-        // 否则"依赖预检按一种准入、真正装载按另一种"会让结论互相矛盾。
-        let active_policy = admission.resolve().map_err(LoadFailure::source)?;
-        let manifest = crate::source::read_manifest(&path).map_err(|err| {
-            LoadFailure::integrity(format!(
-                "插件 {} (id={}) 的 sidecar manifest {} 无效: {err}",
-                entry.name,
-                entry.id.as_deref().unwrap_or("<无 id>"),
-                manifest_path.display()
-            ))
-        })?;
-        crate::source::validate_manifest(&manifest).map_err(|err| {
-            LoadFailure::integrity(format!(
-                "插件 {} (id={}) 的 sidecar manifest 身份无效: {err}",
-                entry.name,
-                entry.id.as_deref().unwrap_or("<无 id>")
-            ))
-        })?;
-        // 有生效来源策略时，依赖声明也必须先过 artifact/manifest 准入，
-        // 不能从未验证的 sidecar 直接做依赖决策。
-        if let Some(policy) = &active_policy {
-            policy.verify_classified(&path).map_err(|err| {
-                LoadFailure::new(
-                    err.category,
-                    format!(
-                        "插件 {} (id={}) 的 sidecar manifest 未通过来源准入: {}",
-                        entry.name,
-                        entry.id.as_deref().unwrap_or("<无 id>"),
-                        err.message
-                    ),
-                )
-            })?;
-        }
-        Ok(Some(PlanEntrySpec {
-            id: manifest.id,
-            version: manifest.version,
-            provides: manifest.provides,
-            requires: manifest.requires,
-            optional_requires: manifest.optional_requires,
-        }))
-    }
-}
-
-impl PluginSource for DiskPluginSource {
-    fn load(
-        &self,
-        entry: &Entry,
-        search: &[PathBuf],
-        revision: u64,
-    ) -> std::result::Result<LoadedFile, String> {
-        self.load_with(entry, search, revision, &self.admission())
-    }
-
-    fn load_admitted(
-        &self,
-        entry: &Entry,
-        search: &[PathBuf],
-        revision: u64,
-        admission: &SourceAdmission,
-    ) -> std::result::Result<LoadedFile, String> {
-        self.load_with(entry, search, revision, admission)
-    }
-
-    fn load_classified(
-        &self,
-        entry: &Entry,
-        search: &[PathBuf],
-        revision: u64,
-        admission: &SourceAdmission,
-    ) -> std::result::Result<LoadedFile, LoadFailure> {
-        self.load_with_classified(entry, search, revision, admission)
-    }
-
-    fn plan_entry(
-        &self,
-        entry: &Entry,
-        search: &[PathBuf],
-    ) -> std::result::Result<Option<PlanEntrySpec>, String> {
-        self.plan_entry_with(entry, search, &self.admission())
-    }
-
-    fn plan_entry_admitted(
-        &self,
-        entry: &Entry,
-        search: &[PathBuf],
-        admission: &SourceAdmission,
-    ) -> std::result::Result<Option<PlanEntrySpec>, String> {
-        self.plan_entry_with(entry, search, admission)
-    }
-
-    fn plan_entry_classified(
-        &self,
-        entry: &Entry,
-        search: &[PathBuf],
-        admission: &SourceAdmission,
-    ) -> std::result::Result<Option<PlanEntrySpec>, LoadFailure> {
-        self.plan_entry_with_classified(entry, search, admission)
-    }
-}
-
 /// 一次声明预检的**分类结论**（O7）。
 ///
-/// [ADR 0007]：这是**声明**的结论，不是运行时事实——`Checked` 不代表绑定成功、
+/// 这是**声明**的结论，不是运行时事实——`Checked` 不代表绑定成功、
 /// 不代表插件 Active、也不代表服务在目标 realm 里可见。报告只做诊断：任何分类都
 /// **不改变**预检的门禁结果（Ok/Err 与 O7 之前逐字一致）。
-///
-/// [ADR 0007]: ../../docs/adr/0007-version-is-diagnostic-only.md
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PreflightReport {
     /// 本次预检不适用：显式 `dependencyPlan` 覆盖 manifest，或没有可检查的启用行。
@@ -5277,7 +4488,7 @@ struct PlanCollector<'a> {
     row_startup: &'a HashMap<String, RowStartup>,
     /// 非 group 行的遍历序号（与跳过/收集无关，便于错误定位）。
     next_row: usize,
-    /// 与 [`DesiredWalk`] / [`find_by_label`] 保持同一走法的 DFS 匿名行序号表。
+    /// 与 `diff::DesiredWalk` / [`find_by_label`] 保持同一走法的 DFS 匿名行序号表。
     ordinals: HashMap<String, usize>,
     /// 收集到的计划条目（喂 [`crate::plan::resolve`]）。
     entries: Vec<CollectedPlanEntry>,
@@ -5823,7 +5034,7 @@ impl RowScopes {
 /// 递归插值：把配置树里的 `!!js` 标记换成**真实值**（上游 `config/utils.ts:12-22`）。
 ///
 /// 两处调用（同一个函数，判据因此只有一套）：
-/// - **决策期预检**（[`DesiredWalk::visit`]）：只为"能不能算"与"错误里带路径"，
+/// - **决策期预检**（`diff::DesiredWalk::visit`）：只为"能不能算"与"错误里带路径"，
 ///   结果不落地——真正的值由下一处给出；
 /// - **`internal/config` 链**（[`attach_interpolation`]）：每行 fiber 解析配置时现算，
 ///   算出来的才是插件真正收到的值。于是"上下文变了，表达式就重新答一次"这条性质
@@ -7090,318 +6301,8 @@ fn clear_reload_failures(state: &Arc<LoaderState>, label: &str) {
     }
 }
 
-fn find_by_label<'a>(entries: &'a mut [Entry], label: &str) -> Option<&'a mut Entry> {
-    let mut ordinals = HashMap::new();
-    find_by_label_into(entries, label, &mut ordinals)
-}
-
-/// 与 [`desired_rows`] **同一走法**的查找：同一个计数器语义、同样的遍历规则
-/// （见 [`stable_label`]）。两处若漂移，回写就会落到错误的行上。
-fn find_by_label_into<'a>(
-    entries: &'a mut [Entry],
-    label: &str,
-    ordinals: &mut HashMap<String, usize>,
-) -> Option<&'a mut Entry> {
-    for entry in entries.iter_mut() {
-        if stable_label(entry, ordinals) == label {
-            return Some(entry);
-        }
-        if let Some(found) = find_by_label_into(&mut entry.children, label, ordinals) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-/// 收集指定行（及其全部后代，当目标为组行时）的结构行标集合，与 `stable_label` 同序。
-fn collect_subtree_labels(entries: &[Entry], target: &str) -> HashSet<String> {
-    fn visit(
-        entries: &[Entry],
-        target: &str,
-        in_subtree: bool,
-        ordinals: &mut HashMap<String, usize>,
-        out: &mut HashSet<String>,
-    ) {
-        for entry in entries {
-            let label = stable_label(entry, ordinals);
-            let matched = in_subtree || label == target;
-            if matched {
-                out.insert(label);
-            }
-            visit(&entry.children, target, matched, ordinals, out);
-        }
-    }
-    let mut ordinals = HashMap::new();
-    let mut out = HashSet::new();
-    visit(entries, target, false, &mut ordinals, &mut out);
-    out
-}
-
-/// 现在**应当**挂着的一行：叶子条目 + 稳定行标 + 派生挂载上下文 + 上下文输入。
-///
-/// group 行自己不挂载（只是容器），所以这里只有叶子行。
-#[derive(Clone)]
-struct FlatRow {
-    label: String,
-    entry: Entry,
-    /// 这一行的派生上下文（M4-1）：隔离域与 intercept 都已按祖先链叠加。
-    scope: Ctx,
-    /// 派生上下文的自变量（M4-3 的 diff 用它判断"上下文变没变"）。
-    scope_inputs: Vec<ScopeInput>,
-}
-
-/// 派生上下文的自变量：链上每层的 label + `isolate`/`intercept` 声明。
-fn scope_inputs(chain: &[(String, Entry)]) -> Vec<ScopeInput> {
-    chain
-        .iter()
-        .map(|(label, entry)| ScopeInput {
-            label: label.clone(),
-            isolate: entry.isolate.clone(),
-            intercept: entry.intercept.clone(),
-        })
-        .collect()
-}
-
-/// 期望态计算阶段发现的一条行级决策问题类别。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DesiredIssueKind {
-    DuplicateLabel,
-    Interpolation,
-}
-
-/// 期望态计算阶段发现的一条行级决策问题。
-struct DesiredIssue {
-    label: String,
-    entry: Entry,
-    kind: DesiredIssueKind,
-    isolate: Option<IsolateScope>,
-    issue: String,
-}
-
-impl std::fmt::Debug for DesiredIssue {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DesiredIssue")
-            .field("label", &self.label)
-            .field("entry", &self.entry)
-            .field("kind", &self.kind)
-            .field("has_isolate", &self.isolate.is_some())
-            .field("issue", &self.issue)
-            .finish()
-    }
-}
-
-/// 为决策问题分配稳定的 `failed_rows` 台账键（重复 label 使用独立键避免被首行 Mount 误清）。
-fn assign_issue_keys(issues: Vec<DesiredIssue>) -> Vec<(String, DesiredIssue)> {
-    let mut dup_counts: HashMap<String, usize> = HashMap::new();
-    issues
-        .into_iter()
-        .map(|issue| {
-            let key = match issue.kind {
-                DesiredIssueKind::Interpolation => issue.label.clone(),
-                DesiredIssueKind::DuplicateLabel => {
-                    let count = dup_counts.entry(issue.label.clone()).or_insert(0);
-                    *count += 1;
-                    if *count == 1 {
-                        format!("{}#duplicate", issue.label)
-                    } else {
-                        format!("{}#duplicate#{}", issue.label, *count)
-                    }
-                }
-            };
-            (key, issue)
-        })
-        .collect()
-}
-
-/// 期望态计算的产物（M4-6 起把"休眠"也记下来：报告要回答"为什么没生效"）。
-struct Desired {
-    rows: Vec<FlatRow>,
-    /// 逐行的问题：不是"禁用"，而是"我们**无法判断**该不该挂"（保留行声明以支持启动策略与上游关联）。
-    issues: Vec<DesiredIssue>,
-    /// 当前**休眠**的叶子行标（自身或祖先的 `disabled` 求值为真）。组行不是"能挂的行"，不计。
-    disabled: Vec<String>,
-}
-
-/// 现在**应当**挂着的一组行——也就是"期望态"（M4-2；M4-3 的 `plan` 拿它做差异）。
-///
-/// 三条纪律：
-/// 1. **整棵树都要走到**：`stable_label` 的序号是全局的，跳过（无论因为 disabled 还是
-///    表达式）都会让编号与 [`find_by_label`] 漂移，回写就落到错误的行上；
-/// 2. **label 只由结构决定**（P2-15）：`!!js`、`disabled` 都不参与编号；
-/// 3. **disabled 现算**：每个叶子行用**自己的**派生 ctx 求值祖先链上的表达式
-///    （上游 `entry.disabled` 的 getter 同理），于是上下文一变，下一次决策就变。
-fn desired_rows(
-    entries: &[Entry],
-    decision: &RowDecision<'_>,
-    parent: &Ctx,
-    scopes: &mut RowScopes,
-) -> Desired {
-    let mut walk = DesiredWalk {
-        decision,
-        parent,
-        scopes,
-        ordinals: HashMap::new(),
-        seen: HashSet::new(),
-        rows: Vec::new(),
-        issues: Vec::new(),
-        disabled: Vec::new(),
-    };
-    walk.visit(entries, &[]);
-    Desired {
-        rows: walk.rows,
-        issues: walk.issues,
-        disabled: walk.disabled,
-    }
-}
-
-struct DesiredWalk<'a, 'b> {
-    decision: &'a RowDecision<'b>,
-    parent: &'a Ctx,
-    scopes: &'a mut RowScopes,
-    ordinals: HashMap<String, usize>,
-    /// 已经出现过的行标：重复 `id` 会撞名（M4-3 之前会静默覆盖装载表记录）。
-    seen: HashSet<String>,
-    rows: Vec<FlatRow>,
-    issues: Vec<DesiredIssue>,
-    disabled: Vec<String>,
-}
-
-impl DesiredWalk<'_, '_> {
-    fn visit(&mut self, entries: &[Entry], ancestors: &[(String, Entry)]) {
-        for entry in entries {
-            let label = stable_label(entry, &mut self.ordinals);
-            // 重复 `id`（或 `id` 撞上生成的行标）必须**报出来**：装载表是 label → 记录，
-            // 静默覆盖会让其中一行的实例变成无人认领的幽灵。重复出现的行**不挂载**，
-            // 语义是"第一行获胜"，且问题进 `failures`/日志（strict 下整体失败）。
-            if !self.seen.insert(label.clone()) {
-                self.issues.push(DesiredIssue {
-                    label,
-                    entry: entry.clone(),
-                    kind: DesiredIssueKind::DuplicateLabel,
-                    isolate: None,
-                    issue: "重复 label（两行解析成同一个行标识；请给它们不同的 id），已跳过该行"
-                        .to_string(),
-                });
-                continue;
-            }
-            let mut chain: Vec<(String, Entry)> = ancestors.to_vec();
-            chain.push((label.clone(), entry.clone()));
-
-            // 组行自己不挂载：它的 `disabled` 会通过链传到每个后代（这是"组禁用"
-            // 的全部机制——不需要逐个子行去改）。
-            if entry.group {
-                self.visit(&entry.children, &chain);
-                continue;
-            }
-
-            // 派生上下文**先派生再决策**：链上的 `!!js` 表达式读的就是这一行的上下文
-            // （上游 `this.evaluate(...)` 同理），所以决策不能没有它。
-            let scope = self.scopes.scope_ctx(self.parent, &chain);
-
-            // 派生 disabled：自己或任一祖先为真 ⇒ 这一行不挂。这是**正常状态**，不报错——
-            // 但 M4-6 起要**记下来**（报告里点名休眠行：用户问的往往是"我配了它，为什么没生效"）。
-            match self.decision.disabled(&chain, &scope) {
-                Ok(true) => {
-                    self.disabled.push(label);
-                    continue;
-                }
-                Ok(false) => {}
-                // 算不出来（子集外 / 语法错）⇒ 不挂载并逐行报出（fail loud 的落点）。
-                Err(issue) => {
-                    self.issues.push(DesiredIssue {
-                        label,
-                        entry: entry.clone(),
-                        kind: DesiredIssueKind::Interpolation,
-                        isolate: Some(scope.isolate.clone()),
-                        issue,
-                    });
-                    continue;
-                }
-            }
-
-            // `config` 位置的 `!!js`：**先算一遍**（M4-4b 的决策期预检）。
-            //
-            // 真正的求值发生在每行 fiber 自己的 `internal/config` 解析里（值要跟着上下文
-            // 走、每次解析现算），这里算的这一遍只为了两件事：
-            // ① 错误带**配置路径**（链上只有"这一行的配置"这一层信息）；
-            // ② 算不出来的行**不挂**——挂了就是把原始标记喂给插件（正是 M1-4 消除的静默错误）。
-            if let Some(config) = &entry.config {
-                let path = format!("{label}.config");
-                if let Err(issue) =
-                    interpolate_value(config, &path, &scope, self.decision.evaluator)
-                {
-                    self.issues.push(DesiredIssue {
-                        label,
-                        entry: entry.clone(),
-                        kind: DesiredIssueKind::Interpolation,
-                        isolate: Some(scope.isolate.clone()),
-                        issue,
-                    });
-                    continue;
-                }
-            }
-            self.rows.push(FlatRow {
-                label,
-                entry: entry.clone(),
-                scope,
-                scope_inputs: scope_inputs(&chain),
-            });
-        }
-    }
-}
-
-/// 行的**稳定 label**：有 `id` 用它，否则 `name#<序号>`（同名行的出现序）。
-///
-/// 这是 P2-15 的修复：原来的 `id ?? name` 会让**同名无 id 的多行互相覆盖**，
-/// 装载表、回写、对账（plan/diff/stale_labels）随之全错。
-///
-/// **label 只由结构决定**（M4-2 修订）：早先"含未求值 `!!js` 的行不消耗序号"会让编号
-/// 依赖求值结果（表达式行、禁用组的子树都会把它改掉），而 [`find_by_label`] 的走法
-/// 一旦与之漂移，回写就落到错误的行上。现在两处都是"整棵树都走、按出现序编号"。
-fn stable_label(entry: &Entry, ordinals: &mut HashMap<String, usize>) -> String {
-    if let Some(id) = &entry.id {
-        return id.clone();
-    }
-    let counter = ordinals.entry(entry.name.clone()).or_insert(0);
-    let label = format!("{}#{}", entry.name, *counter);
-    *counter += 1;
-    label
-}
-
-/// 与装载器同一套结构行标的一行（`id` 或 `name#N`）。
-#[derive(Clone, Debug)]
-pub struct LabeledEntry {
-    pub label: String,
-    pub entry: Entry,
-}
-
-/// 按装载器同一套走法生成叶子行标（组行本身不返回，但会消耗序号）。
-///
-/// `inspect` / `validate` 用它，避免“预览显示 `hello`、`status` 显示 `hello#0`”
-/// 这种无法对应的漂移。重复 `id` 仍会得到相同 label；是否拒绝由解析/装载阶段裁决。
-pub fn labeled_entries(entries: &[Entry]) -> Vec<LabeledEntry> {
-    fn visit(
-        entries: &[Entry],
-        ordinals: &mut HashMap<String, usize>,
-        out: &mut Vec<LabeledEntry>,
-    ) {
-        for entry in entries {
-            let label = stable_label(entry, ordinals);
-            if entry.group {
-                visit(&entry.children, ordinals, out);
-            } else {
-                out.push(LabeledEntry {
-                    label,
-                    entry: entry.clone(),
-                });
-            }
-        }
-    }
-    let mut ordinals = HashMap::new();
-    let mut rows = Vec::new();
-    visit(entries, &mut ordinals, &mut rows);
-    rows
-}
+#[cfg(test)]
+mod test_hooks;
 
 #[cfg(test)]
 mod loader_adopt_tests;

@@ -9,6 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
+mod disk;
+mod plugin_source;
+
+pub use disk::DiskPluginSource;
+pub use plugin_source::{LoadFailure, LoadedFile, PluginSource, PolicyPluginSource};
+
 /// 插件随产物一起发布的清单。文件名是 `<artifact>.manifest.json`。
 ///
 /// `provides` / `requires` / `optionalRequires` 是 **P1-1 的依赖声明**：
@@ -95,20 +101,20 @@ pub fn admission() -> Result<Option<Arc<PluginSourcePolicy>>, String> {
 /// # 为什么它跟着来源走
 /// 进程级 [`set_active_policy`] / [`set_allow_unverified`] 是"后写覆盖先写"的全局量：
 /// 同一进程里两个宿主（或两个 App）策略不同时，后配置的那个会把先配置的悄悄放宽。
-/// 把结论放到**来源对象**上，`PluginSource` 的实现（含 [`crate::loader::PolicyPluginSource`]
+/// 把结论放到**来源对象**上，`PluginSource` 的实现（含 [`PolicyPluginSource`]
 /// 这层包装）就能各自决定自己的准入，互不影响。
 ///
 /// 三条语义是行为契约，不能合并成一个开关：
 /// - [`Self::strict`]：显式严格——**忽略**进程级开发标志，永不被全局放宽；
 /// - [`Self::dev_unverified`]：只对**这个来源**放行，且**不写**进程级标志；
 /// - [`Self::fallback`]：逐字等于 [`admission`]（进程级策略优先，其次是显式开发模式），
-///   它也是 [`crate::loader::PluginSource::admission`] 的缺省值——所以没换来源的宿主
+///   它也是 [`PluginSource::admission`] 的缺省值——所以没换来源的宿主
 ///   行为完全不变。
 ///
 /// # 谁说了算
 /// `strict` 只免疫**进程级开关**。把另一个 `SourceAdmission` 显式传给
-/// [`crate::loader::PluginSource::load_admitted`] /
-/// [`crate::loader::PluginSource::plan_entry_admitted`] 是**调用方自己的选择**，
+/// [`PluginSource::load_admitted`] /
+/// [`PluginSource::plan_entry_admitted`] 是**调用方自己的选择**，
 /// 不是远端输入——嵌套包装时最外层的显式声明生效。
 #[derive(Clone, Debug)]
 pub struct SourceAdmission {

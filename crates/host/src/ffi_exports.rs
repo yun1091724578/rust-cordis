@@ -1,6 +1,32 @@
 //! 宿主提供给 T2 动态库插件的 xtern "C" 回调函数实现（从 lib.rs 拆分）。
 
-use super::*;
+use super::{
+    admit_call, call_inbound, call_lease, call_scope_push, call_scope_top,
+    closed_admission_payload, complete_or_defer, derived_table, dispatch_task,
+    dispatch_task_with_cancel, drain_dispatch_tree, insert_dispatch_task, instances,
+    native_registry_for_ctx, next_dispatch_id, plugin_source_for_ctx, record_async_panic,
+    register_derived, scope_push, scope_top, with_dispatch_timeout, with_iface_timeout,
+    with_next_timeout, with_resolved, with_scope_resolved, with_scope_resolved_as,
+    with_scope_resolved_payload, ActiveCall, CancelOutboundSlot, CatchUnwind, ContinuationKind,
+    DeferFailure, DerivedKind, DispatchRecord, IfaceTrace, Inbound, Instance, Outbound, PanicScope,
+    PendingContinuation, Scoped, TaskWork, DERIVED_HANDLE_TAG,
+};
+use crate::ffi_buf::{
+    args_to_json, call_op, call_plugin, error_arg, fail, json_to_args, payload_of, with_instance,
+    with_instance_as, with_instance_payload, CallFailure, CallOutcome,
+};
+use crate::{mount, patch};
+use cordis_abi::{
+    Blob, ErrorPayload, Out, KIND_DISPATCH, KIND_EVENT, KIND_IFACE, KIND_NEXT, OP_CALLBACK,
+    STATUS_ERR, STATUS_OK,
+};
+use cordis_core::{
+    BoxFuture, CallContext, CallOptions, CleanupErrorKind, Config, Ctx, Disposable, Dyn, Error,
+    ExternService, ExternValue, Level, Plugin, Result, Ret, StreamSink,
+};
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 // ------------------------------------------------------------ 宿主函数实现
 
 pub(crate) unsafe fn blob_as_bytes<'a>(
@@ -312,7 +338,7 @@ pub(crate) unsafe extern "C" fn host_ctx_dispose(handle: u64, target: Blob, out:
             None
         };
         #[cfg(test)]
-        derived_dispose_tests::before_remove(raw);
+        super::derived_dispose_tests::before_remove(raw);
         let entry = table.remove(&raw).expect("validated under the same lock");
         drop(table);
         if let (Some(fiber), Some(runtime)) = (live_fiber, runtime) {

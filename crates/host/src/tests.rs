@@ -1,4 +1,7 @@
 use super::*;
+use crate::ffi_exports::{
+    deliver_outbound, dispatch_impl, spawn_stream_settle, unregister_dispatch_node,
+};
 use std::future::Future;
 
 thread_local! {
@@ -2616,13 +2619,13 @@ fn r3_p2_probe_capabilities_freezes_fallback_admission() {
     struct CapturingSource {
         seen_mode: std::sync::Mutex<Option<String>>,
     }
-    impl crate::loader::PluginSource for CapturingSource {
+    impl crate::source::PluginSource for CapturingSource {
         fn load(
             &self,
             _entry: &crate::patch::Entry,
             _search: &[PathBuf],
             _revision: u64,
-        ) -> std::result::Result<crate::loader::LoadedFile, String> {
+        ) -> std::result::Result<crate::source::LoadedFile, String> {
             unreachable!("probe_capabilities_with must call load_admitted")
         }
         fn load_admitted(
@@ -2631,7 +2634,7 @@ fn r3_p2_probe_capabilities_freezes_fallback_admission() {
             _search: &[PathBuf],
             _revision: u64,
             admission: &crate::source::SourceAdmission,
-        ) -> std::result::Result<crate::loader::LoadedFile, String> {
+        ) -> std::result::Result<crate::source::LoadedFile, String> {
             *self.seen_mode.lock().unwrap() = Some(admission.mode().to_string());
             Err("stop-after-capture".to_string())
         }
@@ -2840,7 +2843,8 @@ async fn r4_p0_ctx_use_child_handle_cannot_impersonate_child_identity_or_inject(
 
 #[tokio::test]
 async fn r4_p0_ctx_use_respects_per_app_strict_plugin_source_over_global() {
-    use crate::loader::{load_with_source, LoadedFile, LoaderConfig, PluginSource};
+    use crate::loader::{load_with_source, LoaderConfig};
+    use crate::source::{LoadedFile, PluginSource};
     use cordis_core::{plugin_fn, Inject};
 
     struct StrictAppASource;

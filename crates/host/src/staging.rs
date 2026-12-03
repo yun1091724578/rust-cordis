@@ -4,6 +4,19 @@ use cordis_core::{Config, Ctx, Error, Plugin, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
+
+/// 读取文件 `(mtime_ns, len)` 指纹；文件不存在或元数据不可读时返回 `None`。
+pub(crate) fn fingerprint(path: &Path) -> Option<(u64, u64)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let mtime = metadata
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos() as u64;
+    Some((mtime, metadata.len()))
+}
 
 // ------------------------------------------------------------ 插件解析
 

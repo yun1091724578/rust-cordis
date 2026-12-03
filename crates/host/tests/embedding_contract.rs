@@ -344,3 +344,29 @@ async fn host_startup_and_method_allow_list_public_contract() {
 
     app.close().await;
 }
+
+#[test]
+fn source_and_loader_public_reexports_match() {
+    use std::any::TypeId;
+
+    assert_eq!(
+        TypeId::of::<dyn cordis_host::source::PluginSource>(),
+        TypeId::of::<dyn cordis_host::loader::PluginSource>()
+    );
+    assert_eq!(
+        TypeId::of::<cordis_host::source::LoadedFile>(),
+        TypeId::of::<cordis_host::loader::LoadedFile>()
+    );
+    assert_eq!(
+        TypeId::of::<cordis_host::source::LoadFailure>(),
+        TypeId::of::<cordis_host::loader::LoadFailure>()
+    );
+    assert_eq!(
+        TypeId::of::<cordis_host::source::PolicyPluginSource>(),
+        TypeId::of::<cordis_host::loader::PolicyPluginSource>()
+    );
+    assert_eq!(
+        TypeId::of::<cordis_host::source::DiskPluginSource>(),
+        TypeId::of::<cordis_host::loader::DiskPluginSource>()
+    );
+}

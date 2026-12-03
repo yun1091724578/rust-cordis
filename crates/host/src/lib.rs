@@ -27,6 +27,10 @@
 //! - [`LoadedPlugin::open`]：读 `PluginDesc`、校验 ABI、把符号转成 `EntryFn`；
 //! - `host_ctx_*`：把内核对象转成 ABI 的 `Blob` / `Out`。
 //!
+//! # 根模块边界
+//! 本 crate 根不再接受子模块的顶层 `use super::*;`，`lib.rs` 也不得使用
+//! `use <mod>::*;` 整体回导；所有非测试子模块均须显式声明依赖（由 `cargo xtask arch` 守卫）。
+//!
 //! 边界约束收得很紧：句柄是**带代际的槽位号**（不含地址，且陈旧句柄会被拒绝）、
 //! **跨边界零分配**（内存永远归宿主）、所有插件代码调用点都先「放锁再调用」
 //! （回调可能重入宿主）。
@@ -62,9 +66,8 @@ pub use staging::{
 #[cfg(test)]
 use cordis_abi::ERROR_FORMAT_V1;
 use ffi_buf::{
-    args_to_json, call_op, call_op_read, call_plugin, decode_plugin_error, error_arg, fail,
-    fail_payload, fail_to, invoke_raw, json_to_args, payload_of, reply, with_instance,
-    with_instance_as, with_instance_payload, CallFailure, CallOutcome,
+    call_op, call_op_read, call_plugin, decode_plugin_error, fail, fail_payload, fail_to,
+    invoke_raw, reply, CallFailure, CallOutcome,
 };
 #[cfg(test)]
 use ffi_buf::{read_retry_cap, CallBuffer, MAX_READ_RETRY_BYTES};
@@ -74,15 +77,16 @@ use crate::source::PluginSourcePolicy;
 
 use cordis_abi::{
     Blob, EntryFn, ErrorPayload, HostApi, Out, PluginDesc, ABI_VERSION, ENTRY_SYMBOL,
-    KIND_DISPATCH, KIND_EVENT, KIND_IFACE, KIND_NEXT, KIND_STREAM_CREDIT, OP_APPLY, OP_CALLBACK,
-    OP_DISPOSE, STATUS_ERR, STATUS_OK, STATUS_PENDING, STATUS_STREAM_GONE, STATUS_TOO_SMALL,
+    KIND_DISPATCH, KIND_IFACE, KIND_NEXT, KIND_STREAM_CREDIT, OP_APPLY, OP_CALLBACK, OP_DISPOSE,
+    STATUS_ERR, STATUS_OK, STATUS_PENDING, STATUS_STREAM_GONE, STATUS_TOO_SMALL,
     STATUS_UNSUPPORTED,
 };
 use cordis_core::{
-    BoxFuture, CallContext, CallOptions, CancelToken, CleanupErrorKind, Config, Ctx, Disposable,
-    Dyn, Error, ExternService, ExternValue, Fiber, Inject, Level, Next, Plugin, PluginKey,
-    PushOutcome, Result, Ret, StreamObserver, StreamOutcome, StreamSink,
+    BoxFuture, CancelToken, CleanupErrorKind, Config, Ctx, Disposable, Fiber, Inject, Next, Plugin,
+    PluginKey, PushOutcome, Result, Ret, StreamObserver, StreamOutcome, StreamSink,
 };
+#[cfg(test)]
+use cordis_core::{CallContext, Dyn, ExternService, ExternValue};
 use serde_json::{json, Value};
 use std::any::Any;
 use std::collections::HashMap;
@@ -2459,7 +2463,14 @@ unsafe fn call_live(handle: u64, op: u32, payload: &str) -> std::result::Result<
 }
 
 mod ffi_exports;
-use ffi_exports::*;
+use ffi_exports::{
+    blob_as_bytes, blob_to_json, blob_to_string, deliver_abort_direct, deliver_cancel_direct,
+    host_ctx_abort, host_ctx_call_iface, host_ctx_dispatch, host_ctx_dispose,
+    host_ctx_dispose_self, host_ctx_effect, host_ctx_emit, host_ctx_fulfill, host_ctx_get,
+    host_ctx_intercept, host_ctx_isolate, host_ctx_next, host_ctx_on, host_ctx_provide,
+    host_ctx_provide_iface, host_ctx_require, host_ctx_set, host_ctx_use, host_log,
+    next_use_revision,
+};
 
 // ------------------------------------------------------------ 原生组件注册表（D8）
 
@@ -2478,7 +2489,7 @@ pub trait NativeRegistry: Send + Sync {
 struct StoreNativeRegistry(Arc<dyn NativeRegistry>);
 
 #[derive(Clone)]
-struct StorePluginSource(Arc<dyn loader::PluginSource>);
+struct StorePluginSource(Arc<dyn source::PluginSource>);
 
 static NATIVE_REGISTRY: RwLock<Option<Arc<dyn NativeRegistry>>> = RwLock::new(None);
 
@@ -2503,11 +2514,11 @@ pub(crate) fn native_registry_for_ctx(ctx: &Ctx) -> Option<Arc<dyn NativeRegistr
         .or_else(native_registry)
 }
 
-static PLUGIN_SOURCE: RwLock<Option<Arc<dyn loader::PluginSource>>> = RwLock::new(None);
+static PLUGIN_SOURCE: RwLock<Option<Arc<dyn source::PluginSource>>> = RwLock::new(None);
 
 /// `ctx_use` 的 `PluginSource` 注入口（D8 的对称 seam）：宿主注入后，
 /// ABI 插件的 `ctx_use` 就能挂进程内组件；缺省回退到磁盘动态库解析。
-pub fn set_plugin_source(source: Arc<dyn loader::PluginSource>) {
+pub fn set_plugin_source(source: Arc<dyn source::PluginSource>) {
     *PLUGIN_SOURCE.write().unwrap() = Some(source);
 }
 
@@ -2515,19 +2526,19 @@ pub fn set_plugin_source(source: Arc<dyn loader::PluginSource>) {
 ///
 /// 装载器 `load_with_source` 在首次对账前会自动把自身来源绑定到所属 App，确保多 App
 /// 同进程隔离（严格 `PolicyPluginSource` 不会被其他 App 的全局宽松源绕过）。
-pub fn set_plugin_source_for(ctx: &Ctx, source: Arc<dyn loader::PluginSource>) {
+pub fn set_plugin_source_for(ctx: &Ctx, source: Arc<dyn source::PluginSource>) {
     ctx.store.set_extension(StorePluginSource(source));
 }
 
-fn plugin_source() -> Arc<dyn loader::PluginSource> {
+fn plugin_source() -> Arc<dyn source::PluginSource> {
     PLUGIN_SOURCE
         .read()
         .unwrap()
         .clone()
-        .unwrap_or_else(|| Arc::new(loader::DiskPluginSource))
+        .unwrap_or_else(|| Arc::new(source::DiskPluginSource))
 }
 
-pub(crate) fn plugin_source_for_ctx(ctx: &Ctx) -> Arc<dyn loader::PluginSource> {
+pub(crate) fn plugin_source_for_ctx(ctx: &Ctx) -> Arc<dyn source::PluginSource> {
     ctx.store
         .extension::<StorePluginSource>()
         .map(|entry| entry.0)
@@ -4182,7 +4193,7 @@ pub fn probe_capabilities_in(path: &std::path::Path, search: &[PathBuf]) -> Resu
 /// 带局部策略的来源——同一次探测里"准入按全局、打开按局部"是两份快照。把来源
 /// 显式传进来之后，结论只来自一个地方。
 fn probe_capabilities_with(
-    source: Arc<dyn loader::PluginSource>,
+    source: Arc<dyn source::PluginSource>,
     path: &std::path::Path,
     search: &[PathBuf],
 ) -> Result<Capabilities> {
