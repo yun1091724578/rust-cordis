@@ -41,7 +41,7 @@ Windows GNU 工具链（非 ASCII 路径 / 本地离线缓存）请使用 `.\car
 
 ## 发布状态与文档索引
 
-**`0.1.10` 已发布到 crates.io**：`rust-cordis-core`、`rust-cordis-abi`、`rust-cordis-macros`、`rust-cordis-host`、`rust-cordis-sdk`（库名 `cordis`）。
+**`0.1.11` 已发布到 crates.io**：`rust-cordis-core`、`rust-cordis-abi`、`rust-cordis-macros`、`rust-cordis-host`、`rust-cordis-process`、`rust-cordis-sdk`（库名 `cordis`）。
 
 - 支持契约与证据索引：[`docs/support-contract.md`](docs/support-contract.md)
 - 平台实测矩阵快照：[`docs/platform-matrix.md`](docs/platform-matrix.md)
