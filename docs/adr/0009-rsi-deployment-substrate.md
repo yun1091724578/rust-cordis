@@ -56,10 +56,15 @@ ADR 0005 的信任模型冲突：循环产物是模型生成代码，逐个人�
 
 理由与边界：
 
-- **`call_id` 复用入站 `dispatch_id`，父链的取值与压栈见 ADR 0010**。
-  本 ADR 只定义字段与写入点；“父 = 最近的、有记录的 iface 跳”由
-  `CALL_SCOPE` 在 `call_inbound` 与 `deliver_outbound` 两个窗口推出，
-  不改 ABI、不加 `HostApi` 字段；
+- **`call_id` 复用入站 `dispatch_id`，父链与多会话关联由宿主压栈推出**：
+  - `parent_call_id`（“父 = 最近的、有记录的 iface 跳”）由宿主在 `call_inbound`
+    入站窗口与 `deliver_outbound` 续延交付窗口（恢复**调用方**那一跳）压入
+    thread-local `CALL_SCOPE` 推出，与取消树的 `DISPATCH_SCOPE` 分离，不改 ABI、不加 `HostApi` 字段；
+  - `correlation_id: Option<Arc<str>>` 支持单机多会话并发归因：提供 `Ctx::with_correlation`
+    （上下文派生继承）与 Future 级 `scope_correlation`（每次 `poll` 前通过 RAII 守卫写入并恢复
+    thread-local `CORRELATION_ID`，显式 `ctx.correlation_id()` 优先），宿主在 `call_inbound` /
+    `PendingContinuation` / `Outbound` / `IfaceTrace` / `deliver_outbound` 全路径快照并恢复，
+    未安装 sink 且无 `correlation_id` 时保持零额外开销；
 - **写入点：调用产生最终结果的地方，一次调用只写一条**：
   1. **core**：`iface_target` 解析失败与随后的版本/方法检查失败（入站派发
      记录尚未创建）。记 `call_id=0`、`callee_uid=0`、
@@ -183,9 +188,11 @@ ADR 0005 的信任模型冲突：循环产物是模型生成代码，逐个人�
 
 ## 3. 不承诺
 
-- **父链的边界（ADR 0010 §2.6）**：T1 异步起点、T1 挂起后的提供者侧、事件起点、
-  T1 在宿主回调里发起、自建线程回调均无父；T2→T1→T2 跳过 T1。
-  这些是语义边界，不是实现缺口。
+- **父链与关联标识的边界**：T2→T2（含 `STATUS_PENDING` 续延恢复后再调）父链完整；
+  T2→T1→T2 在 T1 同步段内跳过 T1 挂到上游 T2；T1 异步起点、T1 挂起后在自己任务里再发起
+  （提供者侧断链）、根事件起点、T1 在宿主回调里发起、插件自建裸线程回调均无父（`parent_call_id=0`；
+  仅当事件在某条 iface 跳内同步执行时会继承当前 `CALL_SCOPE`），自建裸线程也不继承 thread-local
+  `correlation_id`。这些是语义边界，不是实现缺口。
 - **不承诺跨变体隔离**：T2 同进程、同地址空间；评估期隔离是外部循环的事。
 - **不承诺回滚等价于“状态复位”**：两种回滚路径的静态语义不同——apply 失败时
   回滚是重挂旧 `Arc<dyn Plugin>`（同一个已加载模块，`static` 保留）；改 YAML
@@ -232,14 +239,13 @@ ADR 0005 的信任模型冲突：循环产物是模型生成代码，逐个人�
   | `StatusReport.capabilities` + `CapabilityRow` | 新字段 + 新类型（WP2b 已实现） | 导出契约行（含 `services` / `iface_spec_sha256`） |
   | `Provenance.iface_spec_sha256` | 新字段（CLI，WP2b 已实现） | sidecar manifest 的接口规范 hash |
 
-  不构成 0.2 迁移；上表之外不再新增公开面。`callee_uid` / `callee_plugin`
-  由入站结算路径已有信息构造，不为此新增入口。
-- **ADR 0007（版本只做诊断）**：`sha256` 与 `uid` 是身份与诊断，不升级为
-  行为兼容的证明。
-- **ADR 0008（来源准入作用域）**：变体准入沿用来源对象自带的结论
-  （`PolicyPluginSource::strict`），不使用进程级开发放行。
-- **ADR 0010（调用链关联）**：定义 `parent_call_id` 的语义与 `CALL_SCOPE`
-  的两个压栈窗口；本 ADR 的写入点、结果码与盲区不变。
+  不构成 0.2 迁移；上表之外不再新增公开面（另含多会话并发归因的“待验证”入口：
+  `TraceRecord.correlation_id`、`Context::{with_correlation, correlation_id, correlation_id_arc}`、
+  `current_correlation_id`、`enter_correlation`、`scope_correlation`，均登记于 `api-inventory`）。
+  `callee_uid` / `callee_plugin` 由入站结算路径已有信息构造，不为此新增入口。
+- **身份与准入边界**：`Plugin::version`、`sha256` 与 `uid` 仅作身份与诊断元数据，不升级为
+  行为兼容证明或运行时门禁；变体准入沿用来源对象自带的 `SourceAdmission` 结论
+  （`PolicyPluginSource::strict`，见 ADR 0005 §2.2/§2.3），不使用进程级开发放行。
 
 ## 5. 后果
 
@@ -267,8 +273,14 @@ ADR 0005 的信任模型冲突：循环产物是模型生成代码，逐个人�
 
 本 ADR 是设计决策，验收证据登记在 `docs/support-contract.md`：
 
-- 逐跳事实：A→B→C 中 C 失败时产出三条记录（若 A 是根则两条），
-  `parent_call_id` 串成链；按叶子 Err 聚合能把失败归到 C（细节见 ADR 0010 §6）；
+- 逐跳与续延父链：
+  - 同步链：A→B→C 中 C 失败时产出三条记录（若 A 是根则两条），`parent_call_id` 依次指向上一跳，
+    按叶子 Err 聚合只归因到 C（`abi_trace_chain` / `abi_trace_depth`）；
+  - 续延链：B 的调用 `STATUS_PENDING`，`deliver_outbound` 恢复调用方那一跳后 B 再调 C，C 的父仍是 B
+    （`abi_trace_pending`）；多会话并发下每跳携带各自 `correlation_id` 零串线（`abi_trace_correlation`）；
+  - 根与断链边界：根上下文 `emit` 事件、T1 异步任务起点与 T1 挂起后恢复再发起均记 `parent_call_id=0`；
+    T2→T1 同步段→T2 跳过 T1 挂到上游 T2；取消树 `DispatchRecord.parent` 与 `trace_parent` 独立，
+    既有取消级联用例不受影响（`abi_trace_scopes` / `abi_trace_t1_suspend` / `abi_m2c`）；
 - 一跳一条：同一次调用只产出一条记录；出站包装层**只在**三种“入站从未结算”
   的情况下补写 `call_id=0` 的记录：仅出站看门狗超时、poll 边界 panic、
   NoRuntime；有入站结算则不写；
@@ -307,7 +319,8 @@ ADR 0005 的信任模型冲突：循环产物是模型生成代码，逐个人�
 
 出现任一情况，必须重开本 ADR：
 
-- 需要事件/waterfall 级或 T1 异步起点的父链（见 ADR 0010 §7）；
+- 需要事件/waterfall 级因果，或 T1 异步/Pending 起点的父链（需将父链作用域从 thread-local
+  改为随 future 传播，会触碰 core 调用路径），或插件经 ABI 自报调用关系；
 - 需要跨进程/跨重启的链路拼接；
 - 需要并行 episode 或按比例切流（单实例假设不成立）；
 - 需要 RPC 控制面（文件驱动不足以满足消费方）；

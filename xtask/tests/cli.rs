@@ -1108,10 +1108,51 @@ fn docs_consistency_and_reference_index_pass() {
         !readme.contains("dist/cordis-0.1.1-formal"),
         "README.md 不应引用仓库中不存在的 dist/cordis-0.1.1-formal 路径"
     );
+    assert!(
+        !readme.contains("第三方组件（受审计）"),
+        "README.md 不应与 ADR 0005 冲突（T2 不承载第三方插件）"
+    );
+
     let support_contract = root.join("docs/support-contract.md");
     assert!(
         support_contract.is_file(),
         "缺少支持契约文档: {}",
         support_contract.display()
     );
+
+    // 守卫现行文档不再出现已删除 ADR/文档的悬空引用。
+    let deleted_refs = [
+        "ADR 0002",
+        "ADR 0007",
+        "ADR 0008",
+        "ADR 0010",
+        "ADR 0011",
+        "ADR 0012",
+        "docs/support.md",
+        "docs/lifecycle.md",
+        "docs/release-seal.md",
+        "docs/references-and-milestones.md",
+        "SDK指南.md",
+    ];
+    let mut doc_files = vec![
+        root.join("README.md"),
+        root.join("docs/support-contract.md"),
+        root.join("docs/release.md"),
+    ];
+    for entry in std::fs::read_dir(root.join("docs/adr")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "md") {
+            doc_files.push(path);
+        }
+    }
+    for file in doc_files {
+        let content = std::fs::read_to_string(&file).unwrap();
+        for needle in deleted_refs {
+            assert!(
+                !content.contains(needle),
+                "{} 包含已删除文档/ADR 的悬空引用: {needle}",
+                file.display()
+            );
+        }
+    }
 }

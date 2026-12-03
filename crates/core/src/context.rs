@@ -280,7 +280,7 @@ impl CallContext {
         &self.caller
     }
 
-    /// 当前调用的关联标识（ADR 0011）。
+    /// 当前调用的关联标识（ADR 0009 §2.2）。
     pub fn correlation_id(&self) -> Option<&str> {
         self.correlation_id.as_deref()
     }
@@ -417,7 +417,7 @@ pub struct Context {
     /// 与 `isolate`（服务域）/`intercept`（元数据）都不同：它是"注册**在哪里**"的
     /// 身份，派发期由调用点自己的谓词裁决（见 [`crate::hook_scope`]）。
     hook_scope: Option<Arc<crate::ScopeAnchor>>,
-    /// 关联标识（ADR 0011）：多会话并发下绑定到会话上下文的 `session_id` / `run_id`，
+    /// 关联标识（ADR 0009 §2.2）：多会话并发下绑定到会话上下文的 `session_id` / `run_id`，
     /// 由所有派生 ctx 继承并在 `call_iface` 发起时进入调用作用域。
     correlation_id: Option<Arc<str>>,
     pub base_url: Option<String>,
@@ -659,7 +659,7 @@ impl Context {
         self.extend_with(self.intercept.clone(), self.declare.clone())
     }
 
-    /// 派生一个绑定关联标识的子上下文（ADR 0011）。
+    /// 派生一个绑定关联标识的子上下文（ADR 0009 §2.2）。
     ///
     /// 用于单机多会话并发：每个会话派生一份带 `session_id` / `run_id` 的 ctx，
     /// 其后代 ctx（`extend`/`filter`/`isolate`/`intercept`）自动继承该标识，
@@ -1717,7 +1717,7 @@ impl Context {
     /// - 任务收到一个 [`crate::CancelToken`]；所属 fiber 卸载、装载失败或 `App::close()` 时，
     ///   内核会先关闭新任务闸门，再取消全部在飞任务并等待它们退出，然后才卸载依赖者与恢复栈。
     /// - 任务正常结束或 panic 后会自动摘除，不会在长期存活的 fiber 上线性累积。
-    /// - 遵循 ADR 0011：自动继承当前上下文或宿主调用作用域的 `correlation_id`。
+    /// - 遵循 ADR 0009 §2.2：自动继承当前上下文或宿主调用作用域的 `correlation_id`。
     /// - 返回的 [`crate::CancelToken`] 与任务内收到的令牌共享状态，可用于提前取消单条任务。
     pub fn spawn_scoped<F, Fut>(
         self: &Ctx,

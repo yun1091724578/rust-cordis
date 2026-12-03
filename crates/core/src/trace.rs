@@ -1,4 +1,4 @@
-//! 服务调用的逐跳记录（ADR 0009 / ADR 0010）。
+//! 服务调用的逐跳记录（ADR 0009）。
 //!
 //! 记录由宿主写入；`call_id` 复用入站派发 id，`parent_call_id` 由宿主在
 //! iface 入站与续延交付两个窗口压栈推出。内核只负责在解析/校验失败时补一条
@@ -39,7 +39,7 @@ pub struct TraceRecord {
     pub callee_uid: u64,
     /// 实现方运行时名；未记到实现方时退化为请求的服务名，根实现为 `"root"`。
     pub callee_plugin: Box<str>,
-    /// 关联标识（如多会话并发下的 `session_id` / `run_id`，ADR 0011）；未绑定时为 `None`。
+    /// 关联标识（如多会话并发下的 `session_id` / `run_id`，ADR 0009 §2.2）；未绑定时为 `None`。
     pub correlation_id: Option<Arc<str>>,
     pub elapsed: Duration,
     pub outcome: Outcome,
@@ -59,9 +59,9 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 thread_local! {
-    /// 当前 poll 期间的发起方 uid（ADR 0010 §2.1：只覆盖“最近一次 iface 调用”）。
+    /// 当前 poll 期间的发起方 uid（ADR 0009 §2.2：只覆盖“最近一次 iface 调用”）。
     static CALLER_UID: Cell<u64> = const { Cell::new(0) };
-    /// 当前 poll / 回调执行窗口的关联标识（ADR 0011：支持多会话并发归因）。
+    /// 当前 poll / 回调执行窗口的关联标识（ADR 0009 §2.2：支持多会话并发归因）。
     static CORRELATION_ID: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
 }
 

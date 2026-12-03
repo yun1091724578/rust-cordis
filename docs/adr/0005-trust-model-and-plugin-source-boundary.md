@@ -85,9 +85,11 @@ T1/T2 的 plugin、宿主、配置和宿主注入的 log sink 都在同一信任
   seal，走归档仓库 + 准入台账，见 §2.3。ABI 要求对变体同样适用）；
 - 来源解析出策略时，loader 只加载 allow-list 中的
   `(plugin id, semver, source revision, artifact SHA256, abi version)`：
-  strict 恒生效（未覆写 `*_admitted` 的外部来源除外），fallback 在进程级策略
-  存在时生效、无策略且未开开发模式时默认拒绝；`dev_unverified` 下
-  allow-list 不生效（ADR 0008 §3/§4）。
+  准入结论随来源对象（`PluginSource::admission` / `PolicyPluginSource`）走——显式来源准入
+  不依赖进程级回落，`strict` 忽略进程级开发开关；调用方显式传入准入结论时以该结论为准，
+  嵌套包装以最外层声明为准。`strict` 在该来源生效（未覆写 `*_admitted` 的外部自定义来源除外），
+  `fallback` 在进程级策略存在时生效、无策略且未开开发模式时默认拒绝；`dev_unverified` 下
+  allow-list 不生效。
 
 不允许：
 
@@ -136,11 +138,11 @@ allow-list**。如果产品要求更严，可以升级为“必须同仓库”�
   `xtask seal` 只覆盖随宿主发布的插件，变体走归档仓库 + allow-list；
 - **allow-list 在来源解析出策略时生效**：条目按
   `(plugin id, semver, source revision, artifact SHA256, abi version)` 匹配。
-  strict 恒生效（未覆写 `*_admitted` 的外部来源除外，ADR 0008 §4）；
-  fallback 在进程级策略存在时生效（此时它仍是 allow-list 门禁），无策略且
-  未开开发模式时**默认拒绝**；`dev_unverified` 下 allow-list 不生效
-  （ADR 0008 §3）。
-  所以“唯一门禁”只在 strict（且来源确实覆写了 `*_admitted`）下无条件成立；
+  `strict` 恒生效（未覆写 `*_admitted` 的外部来源除外）；
+  `fallback` 在进程级策略存在时生效（此时它仍是 allow-list 门禁），无策略且
+  未开开发模式时**默认拒绝**；`dev_unverified` 下 allow-list 不生效（只放行该来源，
+  不修改进程级标志）。
+  所以“唯一门禁”只在 `strict`（且来源确实覆写了 `*_admitted`）下无条件成立；
 - **准入台账旁挂 attestation 摘要**：摘要写入 allow-list 旁的准入记录，不写进
   `PluginSourcePolicy` 的 JSON。现行 `AllowedPlugin` 没有该字段，且
   `from_json` 未开 `deny_unknown_fields`——写进 policy 会被**静默丢弃**，
@@ -238,9 +240,11 @@ T2 无法在本进程内消除该风险，并把处置责任放到了部署层�
   （ABI 结构的字段由扫描覆盖，那是另一条路径）；
 - 演化产物的 attestation 由部署准入方核对（写入者与核对者分离，§2.3），
   `verify` 只比对 id / semver / revision / hash / ABI；
-- loader 有 allow-list（strict 恒生效，未覆写 `*_admitted` 的外部来源除外；
-  fallback 在进程级策略存在时生效、无策略且未开开发模式时默认拒绝；
-  `dev_unverified` 下 allow-list 不生效，ADR 0008 §3/§4）；
+- loader 有 allow-list（准入结论随 `PluginSource::admission` 走：显式来源准入不依赖
+  进程级回落，`strict` 忽略进程级开发开关；调用方显式传入准入结论时以该结论为准，
+  嵌套包装以最外层声明为准。`strict` 在该来源生效，未覆写 `*_admitted` 的外部来源除外；
+  `fallback` 在进程级策略存在时生效、无策略且未开开发模式时默认拒绝；`dev_unverified` 下
+  allow-list 不生效）；
 - `inspect` / `status` 能显示来源和 revision；
 - 没有来源信息的插件默认拒绝（或显式开发模式）。
 

@@ -4450,7 +4450,7 @@ fn preflight_source_dependency_plan(
         )
     })?;
     // 求解器**只**按声明选提供者：它不知道 realm（报告里 `realmModel=notModeled`），
-    // 也不知道运行期到底谁注册成功（ADR 0007）。
+    // 也不知道运行期到底谁注册成功（版本与声明预检仅作诊断，不作运行期绑定保证）。
     let providers = resolved
         .providers
         .into_iter()

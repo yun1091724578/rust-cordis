@@ -1,5 +1,5 @@
 //! 受管后台任务（`Ctx::spawn_scoped` / `Fiber::spawn_scoped`）：
-//! 生命周期归属 fiber、卸载取消并等待、自然结束自动摘除、ADR 0011 correlation 透传。
+//! 生命周期归属 fiber、卸载取消并等待、自然结束自动摘除、ADR 0009 correlation 透传。
 
 use cordis_core::{
     current_correlation_id, plugin_fn, scope_correlation, App, Config, Ctx, FiberState, Inject,

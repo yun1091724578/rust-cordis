@@ -1,6 +1,6 @@
 # ADR 0006：公开 API 稳定与 0.2 迁移边界
 
-- **状态**：已接受（0.1 约束；2026-12-03 已接入 `cargo-semver-checks` CI 硬门禁，`0.2.0` 将打包宏支持 `CallContext`、载体无关部署层等破坏性升级）
+- **状态**：已接受（0.1 约束；2026-12-03 已接入 `cargo-semver-checks` CI 硬门禁，`#[cordis::service]` 的 `CallContext` / `#[stream]` 扩展已以非破坏方式落地 `0.1.x`，`0.2.0` 将打包 T3 进程载体与载体无关部署层、公开结构收口等破坏性升级）
 - **日期**：2026-11-13（2026-12-03 同步 SemVer 门禁与 `0.2.0` 收口计划）
 - **依据**：`docs/api-inventory.md`、`docs/support-contract.md`、`crates/host/tests/embedding_contract.rs`
 
@@ -39,12 +39,12 @@
 
 ## 4. `0.2.0` 收口条件
 
-`0.1.x` patch 版本严格由 CI `cargo-semver-checks` 守卫，不再破坏公有 trait/类型签名。
+`0.1.x` patch 版本严格由 CI `cargo-semver-checks` 守卫，不再破坏公有 trait/类型签名（其中 `#[cordis::service]` 对 `CallContext`、`#[stream]`、`trace_native_calls` 与 `stream_window` 的支持不破坏既有签名，已作为增量能力在 `0.1.x` 工作区落地）。
 待**真实双消费者（`cordis-agent` + 最小模块化服务宿主实证）**验证完毕后，集中在一个 `0.2.0` 窗口打包以下演进：
 
-1. `#[cordis::service]` 宏支持 `CallContext` 与流式签名；
-2. T3 进程载体（`rust-cordis-process`）与载体无关的部署/金丝雀平面整理；
-3. 0.1 遗留公开结构按 §3 规则收口（如 `#[non_exhaustive]` 或 builder）。
+1. T3 进程载体（`rust-cordis-process`）与载体无关的部署/金丝雀平面整理；
+2. 0.1 遗留公开结构按 §3 规则收口（如 `#[non_exhaustive]` 或 builder）及移除 `0.1.x` 废弃入口；
+3. 按需评估方法级异步流探测（如 `ExternService::is_async_stream` 现行服务级粒度的细化）。
 
 发布 `0.2.0` 时必须同时提供 `0.1 → 0.2` 迁移说明与回归验证。
 

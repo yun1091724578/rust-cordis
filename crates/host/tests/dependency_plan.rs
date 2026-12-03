@@ -867,7 +867,7 @@ async fn default_denied_admission_downgrades_the_preflight_when_lenient() {
 
 // ---------------------------------------------------------------- 声明预检报告（O7）
 //
-// ADR 0007：`loader.report.preflight` 是**声明**结论，不是运行时事实。
+// 声明预检边界：`loader.report.preflight` 是**声明**结论，不是运行时事实。
 // 它不改任何门禁结果（Ok/Err 与 O7 之前逐字一致），只回答"这次预检走到了哪一步、
 // 每个相关行说了什么、哪些行其实没有声明"。因此报告的字段一律用
 // declaration / runtimeVerified=false / realmModel=notModeled 标注它的适用边界，
@@ -1000,7 +1000,7 @@ fn preflight_row<'a>(preflight: &'a Value, label: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("报告里缺少 {label} 行：{preflight}"))
 }
 
-/// 每一份预检报告都必须显式标注自己的适用边界（ADR 0007），
+/// 每一份预检报告都必须显式标注自己的适用边界（声明仅作诊断，不作运行期保证），
 /// 并用 `skipped` 直说"整次预检是否被跳过"（`incomplete`/`downgraded` 为真）。
 fn assert_declaration_scope(preflight: &Value, skipped: bool) {
     assert_eq!(
@@ -1229,7 +1229,7 @@ async fn preflight_reports_no_declaration_when_no_rows_are_enabled() {
 /// O7-e（联动 1）：同域不同版本 ⇒ **声明上不是歧义**（预检 `checked`），
 /// 但运行期同一默认域只能有一个实现 ⇒ 第二个 `provide` 失败。
 ///
-/// 这条是 ADR 0007 的核心证据：声明通过**不等于**运行期绑定成功。
+/// 这条是声明预检诊断边界的核心证据：声明通过**不等于**运行期绑定成功。
 #[tokio::test]
 async fn preflight_checked_does_not_imply_runtime_binding() {
     let (counters, source) = BoundSource::build(

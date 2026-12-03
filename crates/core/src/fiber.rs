@@ -2379,7 +2379,7 @@ impl Fiber {
     ///
     /// - fiber 卸载、装载失败、重载或 `App::close()` 时会先关闭闸门，再取消全部任务并等待它们退出；
     /// - 任务结束（含 panic 或未首次 poll 即被丢弃）时自行从表里摘除，长期运行的 fiber 不会线性累积；
-    /// - 遵循 ADR 0011：自动继承当前宿主调用作用域的 `current_correlation_id()`；若还需优先
+    /// - 遵循 ADR 0009 §2.2：自动继承当前宿主调用作用域的 `current_correlation_id()`；若还需优先
     ///   继承某个 `Ctx` 上绑定的 `with_correlation`，请使用 [`Context::spawn_scoped`](crate::Context::spawn_scoped)。
     pub fn spawn_scoped<F, Fut>(
         self: &Arc<Self>,

@@ -212,9 +212,9 @@ struct Outbound {
     owner: u64,
     continuation: u64,
     kind: ContinuationKind,
-    /// trace 父（ADR 0010 §2.2）：只有 iface 出站写它；续延交付时用它压 CALL_SCOPE。
+    /// trace 父（ADR 0009 §2.2）：只有 iface 出站写它；续延交付时用它压 CALL_SCOPE。
     trace_parent: Option<u64>,
-    /// 关联标识（ADR 0011）：续延交付时恢复，保证跨 `STATUS_PENDING` 的多会话归因不串线。
+    /// 关联标识（ADR 0009 §2.2）：续延交付时恢复，保证跨 `STATUS_PENDING` 的多会话归因不串线。
     trace_correlation: Option<Arc<str>>,
 }
 
@@ -1671,7 +1671,7 @@ fn scope_push(handle: u64, dispatch_id: u64) -> ScopeGuard {
     ScopeGuard
 }
 
-// 调用作用域（ADR 0010）：**只由有记录的 iface 跳维护**，与上面的取消作用域分开。
+// 调用作用域（ADR 0009 §2.2）：**只由有记录的 iface 跳维护**，与上面的取消作用域分开。
 // 事件 / waterfall / 流只压 DISPATCH_SCOPE，不压这一条，避免父指向无记录的 id。
 thread_local! {
     static CALL_SCOPE: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1740,7 +1740,7 @@ struct PendingContinuation {
     cancel: Option<CancelToken>,
     /// 调用 Future 被丢弃（超时/取消/调用方放弃）时撤销派发记录。
     _abandon: PendingDropGuard,
-    /// trace 父（ADR 0010）：settle 时写记录用。
+    /// trace 父（ADR 0009 §2.2）：settle 时写记录用。
     trace_parent: Option<u64>,
     /// 这次入站是否要写记录（事件 / 流为 false）。
     traced: bool,
@@ -2005,7 +2005,7 @@ unsafe fn call_inbound(
         // 调用期间把"正在执行的那次派发"压进作用域：插件在回调内部发起的
         // 出站派发因此能记下父节点（取消级联）。
         let _scope = scope_push(handle, dispatch_id);
-        // 调用作用域（ADR 0010）：只有有记录的 iface 跳压它。
+        // 调用作用域（ADR 0009 §2.2）：只有有记录的 iface 跳压它。
         let _call_scope = traced.then(|| call_scope_push(dispatch_id));
         invoke_raw(instance.call, handle, op, &payload.to_string())
     };
