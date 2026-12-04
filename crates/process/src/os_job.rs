@@ -250,6 +250,11 @@ impl ManagedChild {
         self.child.as_mut()
     }
 
+    /// Returns `true` once the child process has exited and been reaped (`self.child` cleared).
+    pub fn is_reaped(&self) -> bool {
+        self.child.is_none()
+    }
+
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         match self.child.as_mut() {
             Some(child) => match child.try_wait()? {
@@ -479,5 +484,28 @@ mod tests {
         assert!(!is_allowed_env_name(OsStr::new("SESSION_COOKIE"), &allow));
         assert!(!is_allowed_env_name(OsStr::new("MY_APIKEY"), &allow));
         assert!(!is_allowed_env_name(OsStr::new("LC_SECRET_TOKEN"), &allow));
+    }
+
+    #[test]
+    fn managed_child_is_reaped_transitions_after_terminate() {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "exit 0"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "exit 0"]);
+            c
+        };
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn short-lived child");
+        let mut managed = ManagedChild::attach(child, JobLimits::default()).expect("attach");
+        assert!(!managed.is_reaped());
+        managed.terminate_and_reap();
+        assert!(managed.is_reaped());
     }
 }

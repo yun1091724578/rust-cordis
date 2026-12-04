@@ -149,17 +149,17 @@ impl LiveWorker {
             .checked_add(grace)
             .unwrap_or_else(Instant::now);
         loop {
-            let status = {
+            let done = {
                 let mut handle = self.proc_handle.lock().unwrap_or_else(|e| e.into_inner());
-                handle.try_wait()
+                handle.is_reaped() || matches!(handle.try_wait(), Ok(Some(_)) | Err(_))
             };
-            match status {
-                Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                _ => break,
+            if done {
+                return;
             }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
         let mut handle = self.proc_handle.lock().unwrap_or_else(|e| e.into_inner());
         handle.terminate_and_reap();
@@ -1130,8 +1130,7 @@ impl WorkerSupervisor {
 
     /// Invoked from dedicated OS transport I/O threads on pipe EOF/error.
     fn handle_worker_failure_sync(&self, failed: &Arc<LiveWorker>, err: WireErrorPayload) {
-        failed.kill_and_reap_blocking(err);
-        let prev = {
+        let (prev, should_reap) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let is_current = matches!(
                 &guard.phase,
@@ -1140,11 +1139,16 @@ impl WorkerSupervisor {
             if is_current {
                 let p = std::mem::replace(&mut guard.phase, SupervisorPhase::Idle);
                 self.transition_to_failure_state(&mut guard);
-                Some(p)
+                (Some(p), true)
             } else {
-                None
+                // During intentional `Draining` shutdown, `graceful_shutdown_blocking` owns reaping.
+                let draining = matches!(guard.phase, SupervisorPhase::Draining);
+                (None, !draining)
             }
         };
+        if should_reap {
+            failed.kill_and_reap_blocking(err);
+        }
         drop(prev);
     }
 
