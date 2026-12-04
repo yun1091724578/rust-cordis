@@ -17,19 +17,21 @@ use crate::blocking::{run_blocking_io, BlockingError};
 use crate::os_job::{
     apply_filtered_env, is_allowed_env_name, strip_windows_verbatim_prefix, JobLimits, ManagedChild,
 };
+use crate::sandbox::{DefaultProcessLauncher, ProcessLauncher, SandboxCapabilities, SandboxPolicy};
 use crate::transport::{
     start_pipe_io, CancelDisposition, FrameWriter, PendingTable, PipeHandles, SendFrameError,
-    StderrTail,
+    StderrTail, StreamEvent,
 };
 use crate::wire::{
     sha256_file_hex, HostToWorker, WireCallerIdentity, WireErrorCodes, WireErrorPayload,
     DEFAULT_MAX_FRAME_BYTES, DEFAULT_WIRE_PROTOCOL_VERSION, MAX_ALLOWED_FRAME_BYTES,
 };
-use cordis_core::{CancelToken, Ctx};
+use cordis_core::{CancelToken, Ctx, PushOutcome, StreamSink};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
@@ -66,6 +68,8 @@ pub struct WorkerSpec {
     pub restart_window: Duration,
     pub circuit_cooldown: Duration,
     pub job_limits: JobLimits,
+    pub sandbox: SandboxPolicy,
+    pub launcher: Option<Arc<dyn ProcessLauncher>>,
 }
 
 impl WorkerSpec {
@@ -90,6 +94,89 @@ impl WorkerSpec {
             restart_window: Duration::from_millis(DEFAULT_RESTART_WINDOW_MS),
             circuit_cooldown: Duration::from_millis(DEFAULT_CIRCUIT_COOLDOWN_MS),
             job_limits: JobLimits::default(),
+            sandbox: SandboxPolicy::default(),
+            launcher: None,
+        }
+    }
+
+    pub fn with_sandbox(mut self, sandbox: SandboxPolicy) -> Self {
+        self.sandbox = sandbox;
+        self
+    }
+
+    pub fn with_launcher(mut self, launcher: Arc<dyn ProcessLauncher>) -> Self {
+        self.launcher = Some(launcher);
+        self
+    }
+}
+
+/// Per-call metadata forwarded over the T3 wire envelope (`Req` / `ReqStream`).
+#[derive(Debug, Clone, Default)]
+pub struct WorkerCallMeta {
+    pub deadline_ms: Option<u64>,
+    pub correlation_id: Option<String>,
+    pub caller: Option<WireCallerIdentity>,
+    pub call_id: Option<u64>,
+    pub parent_call_id: Option<u64>,
+}
+
+enum InFlightKind {
+    Request,
+    Stream,
+}
+
+/// RAII guard ensuring every dispatched T3 request or stream is removed from `PendingTable` and
+/// receives a one-way `Cancel` frame even when the outer caller future is dropped (e.g. `timeout`
+/// or `select!` cancellation).
+struct InFlightGuard {
+    worker: Arc<LiveWorker>,
+    id: u64,
+    kind: InFlightKind,
+    caller_cancel: CancelToken,
+    active: bool,
+}
+
+impl InFlightGuard {
+    fn new(
+        worker: Arc<LiveWorker>,
+        id: u64,
+        kind: InFlightKind,
+        caller_cancel: CancelToken,
+    ) -> Self {
+        Self {
+            worker,
+            id,
+            kind,
+            caller_cancel,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+
+    fn cancel_now(&mut self, reason: &str) -> CancelDisposition {
+        self.active = false;
+        match self.kind {
+            InFlightKind::Request => self.worker.pending.remove_request(self.id),
+            InFlightKind::Stream => self.worker.pending.remove_stream(self.id),
+        }
+        self.worker
+            .writer
+            .cancel_request(self.id, reason.to_string())
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let reason = if self.caller_cancel.is_cancelled() {
+                "host_cancel"
+            } else {
+                "host_lifecycle"
+            };
+            let _ = self.cancel_now(reason);
         }
     }
 }
@@ -98,6 +185,8 @@ impl WorkerSpec {
 struct LiveWorker {
     pid: u32,
     binary_sha256: Option<Arc<str>>,
+    supports_stream: AtomicBool,
+    sandbox_capabilities: SandboxCapabilities,
     error_codes: WireErrorCodes,
     writer: Arc<FrameWriter>,
     pending: Arc<PendingTable>,
@@ -199,11 +288,6 @@ pub struct WorkerSupervisor {
     shutdown_cancel: CancelToken,
 }
 
-/// Single audited `std::process::Command::spawn()` site for T3 workers (tracked by `xtask arch`).
-fn spawn_worker_process(cmd: &mut Command) -> std::io::Result<Child> {
-    cmd.spawn()
-}
-
 impl WorkerSupervisor {
     pub fn new(mut spec: WorkerSpec, initial_config: Value) -> Arc<Self> {
         spec.max_frame_bytes = if spec.max_frame_bytes == 0 {
@@ -287,6 +371,14 @@ impl WorkerSupervisor {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match &guard.phase {
             SupervisorPhase::Ready(w) => w.binary_sha256.clone(),
+            _ => None,
+        }
+    }
+
+    pub fn effective_sandbox_capabilities(&self) -> Option<SandboxCapabilities> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &guard.phase {
+            SupervisorPhase::Ready(w) => Some(w.sandbox_capabilities),
             _ => None,
         }
     }
@@ -496,8 +588,8 @@ impl WorkerSupervisor {
         {
             Ok(w) => w,
             Err(err) => {
-                // Do not penalize circuit breaker on caller-initiated cancellation.
-                if err.category != "cancel" {
+                // Do not penalize circuit breaker on caller-initiated cancellation or policy rejections.
+                if err.category != "cancel" && err.category != "policy" {
                     self.record_failure_locked();
                 }
                 return Err(err);
@@ -609,6 +701,34 @@ impl WorkerSupervisor {
         std::result::Result<Value, WireErrorPayload>,
         Option<Arc<str>>,
     ) {
+        self.call_with_meta(
+            method,
+            args,
+            WorkerCallMeta {
+                deadline_ms,
+                correlation_id,
+                caller,
+                call_id: None,
+                parent_call_id: None,
+            },
+            cancel,
+            caller_cancel,
+        )
+        .await
+    }
+
+    /// Forward an RPC request with full [`WorkerCallMeta`] (including `call_id` / `parent_call_id`).
+    pub async fn call_with_meta(
+        self: &Arc<Self>,
+        method: &str,
+        args: Value,
+        meta: WorkerCallMeta,
+        cancel: &CancelToken,
+        caller_cancel: &CancelToken,
+    ) -> (
+        std::result::Result<Value, WireErrorPayload>,
+        Option<Arc<str>>,
+    ) {
         if cancel.is_cancelled() {
             return (Err(cancel_payload(caller_cancel, "not_executed")), None);
         }
@@ -616,6 +736,22 @@ impl WorkerSupervisor {
             Ok(w) => w,
             Err(err) => return (Err(err), None),
         };
+        self.call_with_meta_on_worker(&worker, method, args, meta, cancel, caller_cancel)
+            .await
+    }
+
+    async fn call_with_meta_on_worker(
+        self: &Arc<Self>,
+        worker: &Arc<LiveWorker>,
+        method: &str,
+        args: Value,
+        meta: WorkerCallMeta,
+        cancel: &CancelToken,
+        caller_cancel: &CancelToken,
+    ) -> (
+        std::result::Result<Value, WireErrorPayload>,
+        Option<Arc<str>>,
+    ) {
         let worker_sha = worker.binary_sha256.clone();
         let id = worker.pending.alloc_req_id();
         let rx = match worker.pending.register_request(id) {
@@ -635,12 +771,164 @@ impl WorkerSupervisor {
             id,
             method: method.to_string(),
             args,
-            deadline_ms,
-            correlation_id,
-            caller,
+            deadline_ms: meta.deadline_ms,
+            correlation_id: meta.correlation_id,
+            caller: meta.caller,
+            call_id: meta.call_id,
+            parent_call_id: meta.parent_call_id,
         };
         if let Err(send_err) = worker.writer.send_frame(&req_frame) {
             worker.pending.remove_request(id);
+            return match send_err {
+                SendFrameError::Overloaded(err) => (Err(err), None),
+                SendFrameError::Broken(err) => {
+                    self.handle_worker_failure_async(worker, err.clone()).await;
+                    (Err(err), worker_sha)
+                }
+            };
+        }
+        let mut guard = InFlightGuard::new(
+            Arc::clone(worker),
+            id,
+            InFlightKind::Request,
+            caller_cancel.clone(),
+        );
+
+        tokio::select! {
+            biased;
+            reply = rx => {
+                guard.disarm();
+                match reply {
+                    Ok(Ok(val)) => {
+                        self.record_success();
+                        (Ok(val), worker_sha)
+                    }
+                    Ok(Err(err)) => {
+                        if err.category == "business" {
+                            self.record_success();
+                        }
+                        (Err(err), worker_sha)
+                    }
+                    Err(_) => (
+                        Err(WireErrorPayload::disconnected(
+                            &self.spec.error_codes,
+                            "worker disconnected before completing request",
+                        )),
+                        worker_sha,
+                    ),
+                }
+            }
+            _ = cancel.cancelled() => {
+                // ADR 0001 §4: excise from memory queue if unsent (`not_executed`), otherwise
+                // enqueue one-way cancel frame and settle immediately (`unknown`).
+                let reason = if caller_cancel.is_cancelled() {
+                    "host_cancel"
+                } else {
+                    "host_lifecycle"
+                };
+                match guard.cancel_now(reason) {
+                    CancelDisposition::ExcisedBeforeSend => {
+                        (Err(cancel_payload(caller_cancel, "not_executed")), None)
+                    }
+                    CancelDisposition::DispatchedToWorker => {
+                        (Err(cancel_payload(caller_cancel, "unknown")), worker_sha)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Forward a credit-backpressured streaming RPC request (`ReqStream` / `StreamCredit` /
+    /// `StreamChunk` / `StreamEnd`) to the worker, transparently falling back to a single-value
+    /// `Req` when the worker did not advertise `"stream"` capability in `WorkerHello`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_stream(
+        self: &Arc<Self>,
+        method: &str,
+        args: Value,
+        meta: WorkerCallMeta,
+        sink: StreamSink,
+        output_schema: Option<&Value>,
+        window: usize,
+        cancel: &CancelToken,
+        caller_cancel: &CancelToken,
+    ) -> (std::result::Result<(), WireErrorPayload>, Option<Arc<str>>) {
+        if cancel.is_cancelled() {
+            return (Err(cancel_payload(caller_cancel, "not_executed")), None);
+        }
+        let worker = match self.ensure_live(cancel, caller_cancel).await {
+            Ok(w) => w,
+            Err(err) => return (Err(err), None),
+        };
+        let worker_sha = worker.binary_sha256.clone();
+
+        if !worker.supports_stream.load(Ordering::Acquire) {
+            let (res, sha) = self
+                .call_with_meta_on_worker(&worker, method, args, meta, cancel, caller_cancel)
+                .await;
+            let val = match res {
+                Ok(v) => v,
+                Err(e) => return (Err(e), sha),
+            };
+            if let Some(schema) = output_schema {
+                if let Err(detail) = crate::schema::validate_json_schema(schema, &val) {
+                    return (
+                        Err(WireErrorPayload::new(
+                            "process.schema_violation",
+                            "protocol",
+                            "reported",
+                            "never",
+                            format!("output schema validation failed for `{method}`: {detail}"),
+                        )),
+                        sha,
+                    );
+                }
+            }
+            match sink.send(val).await {
+                PushOutcome::Sent | PushOutcome::Pending => {
+                    sink.close();
+                    return (Ok(()), sha);
+                }
+                PushOutcome::Gone => {
+                    return (
+                        Err(WireErrorPayload::host_cancel(
+                            "unknown",
+                            "stream consumer dropped",
+                        )),
+                        sha,
+                    );
+                }
+            }
+        }
+
+        let initial_credits = u32::try_from(window.max(1)).unwrap_or(u32::MAX);
+        let id = worker.pending.alloc_req_id();
+        let mut rx = match worker.pending.register_stream(id, initial_credits) {
+            Ok(rx) => rx,
+            Err(_) => {
+                return (
+                    Err(WireErrorPayload::unavailable(
+                        &self.spec.error_codes,
+                        "worker transport closed before stream dispatch",
+                    )),
+                    None,
+                );
+            }
+        };
+
+        let req_frame = HostToWorker::ReqStream {
+            id,
+            method: method.to_string(),
+            args,
+            initial_credits,
+            deadline_ms: meta.deadline_ms,
+            correlation_id: meta.correlation_id,
+            caller: meta.caller,
+            call_id: meta.call_id,
+            parent_call_id: meta.parent_call_id,
+        };
+        if let Err(send_err) = worker.writer.send_frame(&req_frame) {
+            worker.pending.remove_stream(id);
             return match send_err {
                 SendFrameError::Overloaded(err) => (Err(err), None),
                 SendFrameError::Broken(err) => {
@@ -649,44 +937,127 @@ impl WorkerSupervisor {
                 }
             };
         }
+        let mut guard = InFlightGuard::new(
+            Arc::clone(&worker),
+            id,
+            InFlightKind::Stream,
+            caller_cancel.clone(),
+        );
 
-        tokio::select! {
-            biased;
-            reply = rx => match reply {
-                Ok(Ok(val)) => {
-                    self.record_success();
-                    (Ok(val), worker_sha)
+        loop {
+            let evt = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    let reason = if caller_cancel.is_cancelled() {
+                        "host_cancel"
+                    } else {
+                        "host_lifecycle"
+                    };
+                    return match guard.cancel_now(reason) {
+                        CancelDisposition::ExcisedBeforeSend => {
+                            (Err(cancel_payload(caller_cancel, "not_executed")), None)
+                        }
+                        CancelDisposition::DispatchedToWorker => {
+                            (Err(cancel_payload(caller_cancel, "unknown")), worker_sha)
+                        }
+                    };
                 }
-                Ok(Err(err)) => {
+                ev = rx.recv() => ev,
+            };
+
+            match evt {
+                Some(StreamEvent::Chunk(val)) => {
+                    if let Some(schema) = output_schema {
+                        if let Err(detail) = crate::schema::validate_json_schema(schema, &val) {
+                            let _ = guard.cancel_now("schema_violation");
+                            return (
+                                Err(WireErrorPayload::new(
+                                    "process.schema_violation",
+                                    "protocol",
+                                    "reported",
+                                    "never",
+                                    format!(
+                                        "output schema validation failed for `{method}`: {detail}"
+                                    ),
+                                )),
+                                worker_sha,
+                            );
+                        }
+                    }
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            let reason = if caller_cancel.is_cancelled() {
+                                "host_cancel"
+                            } else {
+                                "host_lifecycle"
+                            };
+                            let _ = guard.cancel_now(reason);
+                            return (Err(cancel_payload(caller_cancel, "unknown")), worker_sha);
+                        }
+                        out = sink.send(val) => out,
+                    };
+                    match outcome {
+                        PushOutcome::Sent | PushOutcome::Pending => {
+                            // Grant local credit BEFORE sending StreamCredit so a fast worker
+                            // chunk can never race ahead of remaining_credits.
+                            worker.pending.grant_stream_credit(id, 1);
+                            if let Err(send_err) = worker
+                                .writer
+                                .send_frame(&HostToWorker::StreamCredit { id, credits: 1 })
+                            {
+                                let mut root_err = None;
+                                while let Ok(ev) = rx.try_recv() {
+                                    if let StreamEvent::End(Some(e)) = ev {
+                                        root_err = Some(e);
+                                    }
+                                }
+                                worker.pending.remove_stream(id);
+                                guard.disarm();
+                                if let Some(e) = root_err {
+                                    return (Err(e), worker_sha);
+                                }
+                                if let SendFrameError::Broken(err) = send_err {
+                                    self.handle_worker_failure_async(&worker, err.clone()).await;
+                                    return (Err(err), worker_sha);
+                                }
+                                return (Err(send_err.into_payload()), worker_sha);
+                            }
+                        }
+                        PushOutcome::Gone => {
+                            let _ = guard.cancel_now("host_cancel");
+                            return (
+                                Err(WireErrorPayload::host_cancel(
+                                    "unknown",
+                                    "stream consumer dropped",
+                                )),
+                                worker_sha,
+                            );
+                        }
+                    }
+                }
+                Some(StreamEvent::End(None)) => {
+                    guard.disarm();
+                    self.record_success();
+                    sink.close();
+                    return (Ok(()), worker_sha);
+                }
+                Some(StreamEvent::End(Some(err))) => {
+                    guard.disarm();
                     if err.category == "business" {
                         self.record_success();
                     }
-                    (Err(err), worker_sha)
+                    return (Err(err), worker_sha);
                 }
-                Err(_) => (
-                    Err(WireErrorPayload::disconnected(
-                        &self.spec.error_codes,
-                        "worker disconnected before completing request",
-                    )),
-                    worker_sha,
-                ),
-            },
-            _ = cancel.cancelled() => {
-                // ADR 0001 §4: excise from memory queue if unsent (`not_executed`), otherwise
-                // enqueue one-way cancel frame and settle immediately (`unknown`).
-                worker.pending.remove_request(id);
-                let reason = if caller_cancel.is_cancelled() {
-                    "host_cancel"
-                } else {
-                    "host_lifecycle"
-                };
-                match worker.writer.cancel_request(id, reason.to_string()) {
-                    CancelDisposition::ExcisedBeforeSend => {
-                        (Err(cancel_payload(caller_cancel, "not_executed")), None)
-                    }
-                    CancelDisposition::DispatchedToWorker => {
-                        (Err(cancel_payload(caller_cancel, "unknown")), worker_sha)
-                    }
+                None => {
+                    guard.disarm();
+                    return (
+                        Err(WireErrorPayload::disconnected(
+                            &self.spec.error_codes,
+                            "worker disconnected before completing stream",
+                        )),
+                        worker_sha,
+                    );
                 }
             }
         }
@@ -957,21 +1328,64 @@ impl WorkerSupervisor {
                 ));
             }
 
+            let default_launcher = DefaultProcessLauncher;
+            let launcher: &dyn ProcessLauncher = spec
+                .launcher
+                .as_deref()
+                .unwrap_or(&default_launcher);
+            let mut pre_caps = launcher.supported_capabilities(&spec.sandbox);
+            pre_caps.env_filtered = !spec.inherit_all_env;
+            pre_caps.process_tree_isolated = true;
+            pre_caps.resource_limits_applied = spec.job_limits.has_explicit_limits();
+            if let Err(msg) = spec.sandbox.validate_against(pre_caps) {
+                return Err(WireErrorPayload::new(
+                    "process.sandbox_unsupported",
+                    "policy",
+                    "not_executed",
+                    "never",
+                    msg,
+                ));
+            }
+
             let mut cmd = build_worker_command(&spec, &spawn_target);
-            let child = spawn_worker_process(&mut cmd).map_err(|e| {
+            let launched = launcher.spawn(&mut cmd, &spec.sandbox).map_err(|e| {
                 WireErrorPayload::unavailable(
                     &spec.error_codes,
                     format!("failed to spawn worker `{}`: {e}", spec.binary_path.display()),
                 )
             })?;
-            let pid = child.id();
+            let pid = launched.child.id();
 
-            let mut managed = ManagedChild::attach(child, spec.job_limits).map_err(|e| {
+            let (mut managed, ui_applied) = ManagedChild::attach_with_ui_restrictions(
+                launched.child,
+                spec.job_limits,
+                spec.sandbox.deny_ui_access,
+            )
+            .map_err(|e| {
                 WireErrorPayload::unavailable(
                     &spec.error_codes,
                     format!("failed applying OS resource limits to worker: {e}"),
                 )
             })?;
+
+            let mut final_caps = launched.capabilities;
+            final_caps.env_filtered = !spec.inherit_all_env;
+            final_caps.process_tree_isolated =
+                final_caps.process_tree_isolated || managed.is_tree_isolated();
+            final_caps.resource_limits_applied =
+                final_caps.resource_limits_applied
+                    || (spec.job_limits.has_explicit_limits() && managed.has_job_limits());
+            final_caps.ui_isolated = final_caps.ui_isolated || ui_applied;
+            if let Err(msg) = spec.sandbox.validate_against(final_caps) {
+                managed.terminate_and_reap();
+                return Err(WireErrorPayload::new(
+                    "process.sandbox_unsupported",
+                    "policy",
+                    "not_executed",
+                    "never",
+                    msg,
+                ));
+            }
 
             let (stdin, stdout, stderr) = {
                 let Some(child_ref) = managed.child_mut() else {
@@ -1041,6 +1455,8 @@ impl WorkerSupervisor {
             let live = Arc::new(LiveWorker {
                 pid,
                 binary_sha256: actual_sha256,
+                supports_stream: AtomicBool::new(false),
+                sandbox_capabilities: final_caps,
                 error_codes: spec.error_codes.clone(),
                 writer,
                 pending,
@@ -1116,6 +1532,9 @@ impl WorkerSupervisor {
             self.reap_worker_async(worker, err.clone()).await;
             return Err(err);
         }
+        worker
+            .supports_stream
+            .store(hello.supports_stream(), Ordering::Release);
 
         // Step 2: send initial `Configure` frame and await confirmation.
         if let Err(err) = self
@@ -1377,6 +1796,8 @@ mod tests {
                     deadline_ms: None,
                     correlation_id: None,
                     caller: None,
+                    call_id: None,
+                    parent_call_id: None,
                 })
                 .expect("enqueue within cap");
         }
@@ -1388,6 +1809,8 @@ mod tests {
                 deadline_ms: None,
                 correlation_id: None,
                 caller: None,
+                call_id: None,
+                parent_call_id: None,
             })
             .expect_err("257th queued request must trigger Overloaded");
         match err {

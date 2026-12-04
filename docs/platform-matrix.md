@@ -59,3 +59,5 @@ CI run 记录，只有本地执行记录。
 | 声明式可选依赖（含跨 ABI OP_CAPABILITIES 预挂载探测、挂载后硬封闭与审阅口径一致） | 通过 | 待验证 | 待验证 | 待验证 | `crates/core/tests/three_planes_core.rs` / `crates/core/tests/runtime_cycles.rs` / `crates/sdk/tests/three_planes_sdk.rs` / `crates/host/tests/three_planes_capabilities.rs` / `crates/cli/tests/optional_inject_parity.rs` |
 | 内核、T1 TraceSink 与 `#[cordis::service]` 统一保留单一 TypeId 的结构化 ErrorPayload 错误码 | 通过 | 待验证 | 待验证 | 待验证 | `crates/host/tests/three_planes_capabilities.rs` / `crates/core/tests/three_planes_core.rs` / `crates/sdk/tests/three_planes_sdk.rs` |
 | 跨载体调用控制面与协作取消传播（CallContext、Drop-to-Cancel、T2 OP_CANCEL 与可取消出站调用） | 通过 | 待验证 | 待验证 | 待验证 | `crates/core/tests/three_planes_core.rs` / `crates/host/tests/three_planes_op_cancel.rs` / `crates/host/tests/three_planes_t2_abortable.rs` |
+| T3 子进程载体生命周期、取消隔离、故障恢复与环境变量凭据清洗 | 通过 | 待验证 | 待验证 | 待验证 | `crates/process/tests/t3_carrier_contract.rs` |
+| T3 子进程载体协议版本协商、SHA-256 二进制固定与可选 IO JSON Schema 门禁 | 通过 | 待验证 | 待验证 | 待验证 | `crates/process/tests/t3_carrier_contract.rs` |

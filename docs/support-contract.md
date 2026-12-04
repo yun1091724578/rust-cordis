@@ -1,4 +1,4 @@
-# 支持契约（0.1）
+# 支持契约（0.2）
 
 本文件把散在 ADR 与 `docs/release.md` 里的边界集中到一处，
 并给每一条“保证”标注证据。权威行为以代码与自动化测试为准。
@@ -18,7 +18,7 @@
 - **服务组合**：同进程、按 key 装配。不是服务发现，也不是远程调用协议。
 - **可演进**：ABI 前缀与 `size` 探测保证尾追加兼容；不保证跨 major 的语义兼容。
 
-T1 = 链进宿主的原生插件；T2 = 同进程动态库插件（冻结维护）；T3 = 进程外子进程载体（**声明**：已在仓外下游项目 `cordis-agent` 探索验证，本仓尚未实现，规划上提为独立 crate，仍不提供安全沙箱，见 ADR 0001）。
+T1 = 链进宿主的原生插件；T2 = 同进程动态库插件（`rust-cordis-host`，冻结维护）；T3 = 进程外子进程载体（`rust-cordis-process`，已按 ADR 0001 上提为独立发布 crate，提供独立地址空间/故障域隔离与纵深防御，仍不提供 OS/Wasm 安全沙箱，见 ADR 0005 §5.1）。
 
 ## 分层与归属
 
@@ -26,7 +26,8 @@ T1 = 链进宿主的原生插件；T2 = 同进程动态库插件（冻结维护�
 |---|---|---|
 | core | 服务与生命周期机制、最小通用调用契约 | 重试策略、审批、业务账本、负载均衡 |
 | abi | 线格式、能力协商、兼容与降级 | 信任判定、业务执行保证 |
-| host | 装载、派发、看门狗、宿主可证明的执行阶段 | 替外部系统证明操作成功或幂等 |
+| host（T2，冻结维护） | 同进程 `cdylib` 装载、派发、看门狗、宿主可证明的执行阶段 | 替外部系统证明操作成功或幂等；不再扩张新特性 |
+| process（T3，主轴载体） | 受监管子进程生命周期、NDJSON stdio 协议、凭据环境清洗、进程树回收、SHA-256 固定、可选 IO Schema 门禁 | OS/Wasm 安全沙箱、文件/网络权限收窄、多租户隔离 |
 | sdk / macros | 易用 API、编码适配、声明生成 | 隐式补出不存在的权限或调用事实 |
 | components | 当前的 `registry`；有消费者后才评估阶段 5 的限流、队列、重试、路由 | 修改 core 的基础语义 |
 | 宿主产品 / harness | 工具协议、审批、凭据、执行账本、恢复 | 把领域需求包装成所有插件的强制机制 |
@@ -96,6 +97,8 @@ T1 = 链进宿主的原生插件；T2 = 同进程动态库插件（冻结维护�
 | 声明式可选依赖（含跨 ABI OP_CAPABILITIES 预挂载探测、挂载后硬封闭与审阅口径一致） | 保证 | `crates/core/tests/three_planes_core.rs::plane1_declarative_optional_inject_and_volatile_forwarding`、`crates/core/tests/runtime_cycles.rs::post_mount_add_inject_and_optional_inject_are_hard_rejected`、`crates/sdk/tests/three_planes_sdk.rs::plugin_macro_emits_optional_inject_and_version_and_activates_without_optional`、`crates/host/tests/three_planes_capabilities.rs::plane1_t2_op_capabilities_and_allow_list_bridge`、`crates/host/tests/three_planes_capabilities.rs::plane1_loader_report_and_method_allow_list_bridge_optional_inject`、`crates/cli/tests/optional_inject_parity.rs::inspect_and_status_report_identical_plugin_declared_optional_inject` | `Plugin::optional_inject`、`#[cordis::plugin(optional_inject(...))]` 与 T2 `OP_CAPABILITIES`（handle=0 预挂载探测，不改 `PluginDesc` 布局）统一进入 `patch::merge_effective_inject`，打通 `Capabilities`、`loader.report().capabilities().optionalInject`、`cordis inspect`、`cordis status` 与 `MethodAllowList` 桥接；挂载建表完成后 `Fiber::add_inject` / `add_optional_inject` 硬拒绝运行期扩容（ADR 0013） |
 | 内核、T1 TraceSink 与 `#[cordis::service]` 统一保留单一 TypeId 的结构化 ErrorPayload 错误码 | 保证 | `crates/host/tests/three_planes_capabilities.rs::plane2_core_and_abi_error_payload_share_identical_type_id`、`crates/core/tests/three_planes_core.rs::plane2_t1_trace_preserves_error_payload_codes_across_value_and_stream`、`crates/sdk/tests/three_planes_sdk.rs::service_macro_preserves_error_payload_std_error_boxed_error_and_display` | `rust-cordis-core` 仅依赖 `rust-cordis-abi` 零 `unsafe` 纯数据子集（`default-features = false`，受 `xtask arch` 守卫）并重导出 `ErrorPayload`（与 `cordis_abi::ErrorPayload` 严格同一 `TypeId`）；`classify_error_code` / `to_error_payload` 沿 `source()` 链提取错误码；`StreamSink` 在故障落地时快照 `fault_code` 避免被 `.take()` 抹除；`#[cordis::service]` 三档 autoref 专化同时兼容 `ErrorPayload`、`std::error::Error` 与普通 `Display`（ADR 0013） |
 | 跨载体调用控制面与协作取消传播（CallContext、Drop-to-Cancel、T2 OP_CANCEL 与可取消出站调用） | 保证 | `crates/core/tests/three_planes_core.rs::plane3_t1_call_context_cancel_drop_and_graceful_teardown`、`crates/host/tests/three_planes_op_cancel.rs::plane3_t2_op_cancel_value_silent_stream_and_child_cascade`、`crates/host/tests/three_planes_op_cancel.rs::plane3_legacy_t2_plugin_unsupported_op_cancel_degrades_silently`、`crates/host/tests/three_planes_t2_abortable.rs::plane3_t2_call_iface_abortable_cancels_t1_provider_and_preserves_error_payload` | `CallContext` / `CallOptions` 与惰性 Dekker `SeqCst` `CallCancelSlot` 提供调前短路（`host_cancel` + `not_executed`）、Drop-to-Cancel、优雅卸载期保护与 T2 `OP_CANCEL`（旧插件 `STATUS_UNSUPPORTED` 静默降级）；放弃沉默流经 `drain_dispatch_tree` 级联清理子派发；`ctx_call_iface` 返回 `dispatch_id` 支持 `Ctx::call_iface_abortable` / `call_iface_detailed_abortable`；协作取消不强杀阻塞系统调用（ADR 0013） |
+| T3 子进程载体生命周期、取消隔离、故障恢复与环境变量凭据清洗 | 保证 | `crates/process/tests/t3_carrier_contract.rs::t3_echo_correlation_caller_trace_and_volatile_reconfigure`、`crates/process/tests/t3_carrier_contract.rs::t3_env_credential_isolation_strips_secrets`、`crates/process/tests/t3_carrier_contract.rs::t3_cancel_settles_locally_immediately_without_waiting_for_worker`、`crates/process/tests/t3_carrier_contract.rs::t3_worker_crash_yields_disconnected_unknown_and_lazily_restarts`、`crates/process/tests/t3_carrier_contract.rs::t3_heartbeat_timeout_kills_hung_worker_and_recovers`、`crates/process/tests/t3_carrier_contract.rs::t3_python_cross_language_worker_smoke`、`crates/process/tests/t3_carrier_contract.rs::t3_reused_supervisor_clears_sha256_on_corrupt_restart_and_reports_host_lifecycle_on_shutdown` | `ProcessPlugin` / `ProcessService` / `WorkerSupervisor` 透传 `correlation_id`、宿主绑定 `CallerIdentity` 与 `variant_sha256` 到 `TraceSink`，支持 `apply_volatile` 配置热更、跨语言 worker（如 Python stdio）；子进程启动前清空环境并过滤敏感凭据；调用取消立即在本地以 `host_cancel` 结算；崩溃/心跳超时经 Windows Job Object / Unix 进程组回收并按退避惰性重启，复用 supervisor 在破坏性重启时清空失效 SHA-256 并在停机时返回 `host_lifecycle`；**不提供 OS/Wasm 安全沙箱**（ADR 0001、ADR 0005 §5.1） |
+| T3 子进程载体协议版本协商、SHA-256 二进制固定与可选 IO JSON Schema 门禁 | 保证 | `crates/process/tests/t3_carrier_contract.rs::t3_protocol_mismatch_and_sha256_pinning_fail_closed`、`crates/process/tests/t3_carrier_contract.rs::t3_io_json_schema_gates_invalid_input_and_output` | `WorkerSpec` 强制协议版本协商与可选 `expected_sha256` 二进制指纹校验（不匹配 fail-closed）；`ProcessServiceConfig::with_method_schema` 提供零依赖 JSON Schema 子集输入/输出边界门禁（不支持的关键字 fail-closed，违规返回 `process.schema_violation`） |
 | 历史发布版 × 新宿主 | 待验证 | — | 当前封存对象是三个 `publish = false` 示例插件，不是可发布 crate；正式 `/2` 封存已归档到 `dist/cordis-0.1.0-formal`、`dist/cordis-0.1.1-formal`、`dist/cordis-0.1.2-formal` 与 GitHub Release assets。同版本宿主加载只证明产物可用，不等于跨版本兼容。0.1.2 的 `source.sha256 == host.source_sha256`（`830bf97d…`，224 文件）且 `seal-consume` 通过；2026-11-14 用当前 0.1.2 消费者依次 `seal-consume` 0.1.0/0.1.1/0.1.2 正式封存，三次通过。0.1.0/0.1.1 的 smoke 仍由当前工作区宿主执行，`host.source_sha256` 与各自封存源码树不同，不能写成严格同版本；封存目录不在仓库 CI，仍不写成持续兼容保证。 |
 | 崩溃后任务恢复 | 非目标 | — | 无持久化账本；见 ADR 0003 |
 | 自动重试安全 / exactly-once | 非目标 | — | 当前不提供任何重试判定输入；见 ADR 0003 §4 |

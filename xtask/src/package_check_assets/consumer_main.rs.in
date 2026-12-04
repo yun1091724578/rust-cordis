@@ -13,7 +13,11 @@
 use cordis_abi::sdk;
 use cordis_core::{unique_key, App, Config, Dyn, ExternValue, FnPlugin, FiberState, Inject, Plugin};
 use cordis_host::{apply_via_with_error_format, host_api, loaded_instances, CallFn};
+use cordis_process::{
+    validate_json_schema, MethodIoSchema, ProcessPlugin, ProcessServiceConfig, WorkerSpec,
+};
 use serde_json::json;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// 消费者自己注入的探针值。插件必须把它读回去再派生——写死的默认文案会立刻红。
@@ -91,6 +95,31 @@ async fn run() -> Result<(), String> {
     if sdk_json != json!(PROBE_TEXT.to_uppercase()) {
         return Err(format!("SDK JSON 面返回不符: {sdk_json}"));
     }
+
+    // 验证 `rust-cordis-process` 打包产物的公开 API（Schema 校验 + T3 配置/插件构造）。
+    let t3_schema = json!({
+        "type": "object",
+        "required": ["text"],
+        "properties": { "text": { "type": "string", "minLength": 1 } }
+    });
+    validate_json_schema(&t3_schema, &json!({ "text": PROBE_TEXT }))
+        .map_err(|err| format!("T3 schema 校验意外失败: {err}"))?;
+    if validate_json_schema(&t3_schema, &json!({ "text": "" })).is_ok() {
+        return Err("T3 schema 校验未拒绝空字符串".to_string());
+    }
+    let t3_cfg = ProcessServiceConfig::new(
+        "package_probe_t3",
+        1,
+        WorkerSpec::new(
+            PathBuf::from("probe-worker"),
+            PathBuf::from("."),
+            Vec::new(),
+        ),
+    )
+    .with_methods(["ping"])
+    .with_method_schema("ping", MethodIoSchema::input_only(t3_schema));
+    let _t3_plugin = ProcessPlugin::new("package-check-t3", t3_cfg);
+
     app.root
         .provide(
             "probe.input",

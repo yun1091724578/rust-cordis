@@ -240,6 +240,8 @@ pub struct CallContext {
     caller_meta: Option<Config>,
     caller: CallerIdentity,
     correlation_id: Option<Arc<str>>,
+    call_id: u64,
+    parent_call_id: u64,
     cancel_slot: Arc<CallCancelSlot>,
     variant_sha256: Arc<std::sync::OnceLock<Arc<str>>>,
 }
@@ -256,6 +258,8 @@ impl CallContext {
                 is_root: true,
             },
             correlation_id: None,
+            call_id: 0,
+            parent_call_id: 0,
             cancel_slot: Arc::new(CallCancelSlot::new(None, None)),
             variant_sha256: Arc::new(std::sync::OnceLock::new()),
         }
@@ -285,6 +289,16 @@ impl CallContext {
     /// 当前调用的关联标识（ADR 0009 §2.2）。
     pub fn correlation_id(&self) -> Option<&str> {
         self.correlation_id.as_deref()
+    }
+
+    /// 当前调用的 Span ID（未开启追踪且未安装拦截器时为 0，ADR 0014 平面一）。
+    pub fn call_id(&self) -> u64 {
+        self.call_id
+    }
+
+    /// 发起本次调用时的父 Span ID（根调用为 0，ADR 0014 平面一）。
+    pub fn parent_call_id(&self) -> u64 {
+        self.parent_call_id
     }
 
     /// 当前调用的关联标识引用计数句柄（零拷贝跨任务传递）。
@@ -453,6 +467,23 @@ impl Drop for RootKeepalive {
         self._fiber.cancel_on_drop();
         self.store.clear_hooks();
     }
+}
+
+struct PreparedIfaceCall {
+    started: std::time::Instant,
+    traced: bool,
+    has_interceptors: bool,
+    correlation_id: Option<Arc<str>>,
+    caller_uid: u64,
+    callee_uid: u64,
+    callee_plugin: String,
+    call_id: u64,
+    parent_call_id: u64,
+    iface: Arc<dyn crate::ExternService>,
+    cancel_slot: Arc<CallCancelSlot>,
+    call_variant_slot: Arc<std::sync::OnceLock<Arc<str>>>,
+    call_ctx: CallContext,
+    invocation: Option<crate::CallInvocation>,
 }
 
 impl Context {
@@ -928,101 +959,31 @@ impl Context {
         // 解析与元数据在**调用时**算；校验与真正的调用留在 future 里
         // （await 之前不产生副作用——既有语义，逐字保留）。
         //
-        // 没有安装记录出口时，调用器不构造身份快照、也不包 poll 级作用域：
+        // 没有安装记录出口与拦截器时，调用器不分配 Span ID、也不包多余 poll 作用域：
         // ADR 0009 要求“未安装 sink 只多一次原子读”。
-        let traced = self.store.has_trace_sink();
-        let started = std::time::Instant::now();
-        // 无论是否安装 `TraceSink`，一律按 `ctx.correlation_id > current_correlation_id()`
-        // 捕获调用点关联标识，与 `call_iface_stream` 保持完全一致，防止跨任务移动 future 时丢失。
-        let correlation_id = self
-            .correlation_id
-            .clone()
-            .or_else(crate::trace::current_correlation_id);
-        let caller = self.caller_identity();
-        // 宿主方法白名单准入：最先执行，不依赖 `TraceSink`，拒绝时不暴露服务/方法存在性，
-        // 也不执行提供者代码（certainty = not_executed）。
-        if self.store.has_call_auth_hook() {
-            if let Err(err) = self.store.authorize_call(&caller, service, method) {
-                if traced {
-                    self.store.record_trace(crate::trace::failed(
-                        format!("{service}.{method}"),
-                        caller.fiber_uid,
-                        correlation_id,
-                        service,
-                        "host_unauthorized",
-                        started,
-                    ));
-                }
-                return Box::pin(async move { Err(err as crate::Error) });
-            }
-        }
-        let caller_uid = self
-            .fiber_opt()
-            .map(|fiber| fiber.uid())
-            .unwrap_or_else(|| {
-                if self.has_attached_fiber() {
-                    crate::fiber::UID_DISPOSED
-                } else {
-                    crate::fiber::UID_ROOT
-                }
-            });
-        // 调前显式取消短路：在解析/执行提供者前直接失败（certainty = not_executed）。
-        if opts
-            .cancel
-            .as_ref()
-            .is_some_and(crate::CancelToken::is_cancelled)
-        {
-            if traced {
-                self.store.record_trace(crate::trace::failed(
-                    format!("{service}.{method}"),
-                    caller_uid,
-                    correlation_id,
-                    service,
-                    "host_cancel",
-                    started,
-                ));
-            }
-            let err = pre_dispatch_cancel_error(service, method);
-            return Box::pin(async move { Err(err) });
-        }
-        let (iface, caller_meta, callee_fiber) = match self.iface_target_with_owner(service) {
-            Ok(triple) => triple,
-            Err(err) => {
-                if traced {
-                    self.store.record_trace(crate::trace::failed(
-                        format!("{service}.{method}"),
-                        caller_uid,
-                        correlation_id,
-                        service,
-                        "resolve_failed",
-                        started,
-                    ));
-                }
-                return Box::pin(async move { Err(err) });
-            }
+        let prepared = match self.prepare_iface_call(service, method, opts, false) {
+            Ok(p) => p,
+            Err(err) => return Box::pin(async move { Err(err) }),
         };
-        // 仅挂接调前仍未取消的提供方代次令牌，避免卸载清理期内发起的优雅收尾调用被误标为已取消；
-        // 调用方卸载取消通过托管任务 / T2 派发树释放 Future（Drop-to-Cancel）或显式 `CallOptions::with_cancel` 传播，
-        // 避免在调用方尚未进入 teardown 闭环前抢跑回调。
-        let callee_gen = callee_fiber
-            .as_ref()
-            .map(|fiber| fiber.generation_cancel_token())
-            .filter(|token| !token.is_cancelled());
-        let callee_owner = callee_fiber
-            .as_ref()
-            .map(|fiber| (fiber.uid(), fiber.name().to_string()));
-        let cancel_slot = Arc::new(CallCancelSlot::new(opts.cancel, callee_gen));
-        let call_variant_slot = Arc::new(std::sync::OnceLock::new());
-        let call_ctx = CallContext {
-            caller_meta,
-            caller,
-            correlation_id: correlation_id.clone(),
-            cancel_slot: cancel_slot.clone(),
-            variant_sha256: Arc::clone(&call_variant_slot),
-        };
-        let (service, method) = (service.to_string(), method.to_string());
+        let PreparedIfaceCall {
+            started,
+            traced,
+            has_interceptors,
+            correlation_id,
+            caller_uid,
+            callee_uid,
+            callee_plugin,
+            call_id,
+            parent_call_id,
+            iface,
+            cancel_slot,
+            call_variant_slot,
+            call_ctx,
+            invocation,
+        } = prepared;
+        let trace_native = iface.trace_native_calls();
         let store = self.store.clone();
-        let (trace_service, trace_method) = (service.clone(), method.clone());
+        let (trace_service, trace_method) = (service.to_string(), method.to_string());
         let check_correlation = correlation_id.clone();
         let inner: BoxFuture<Result<Config>> = Box::pin(async move {
             if let Err(err) = Self::check_iface_call(&iface, &trace_service, version, &trace_method)
@@ -1031,6 +992,7 @@ impl Context {
                     let corr = check_correlation.or_else(crate::trace::current_correlation_id);
                     store.record_trace(crate::trace::failed(
                         format!("{trace_service}.{trace_method}"),
+                        parent_call_id,
                         caller_uid,
                         corr,
                         &trace_service,
@@ -1046,6 +1008,7 @@ impl Context {
                     let corr = check_correlation.or_else(crate::trace::current_correlation_id);
                     store.record_trace(crate::trace::failed(
                         format!("{trace_service}.{trace_method}"),
+                        parent_call_id,
                         caller_uid,
                         corr,
                         &trace_service,
@@ -1055,36 +1018,75 @@ impl Context {
                 }
                 return Err(pre_dispatch_cancel_error(&trace_service, &trace_method));
             }
+            let interceptors = if has_interceptors {
+                Some(store.call_interceptors_snapshot())
+            } else {
+                None
+            };
             let record_native = traced && iface.trace_native_calls();
-            let result = iface.call(call_ctx, trace_method.clone(), args).await;
-            if record_native {
-                let variant_sha256 = call_variant_slot
-                    .get()
-                    .cloned()
-                    .or_else(|| iface.variant_sha256());
-                let corr = check_correlation.or_else(crate::trace::current_correlation_id);
-                let (callee_uid, callee_plugin) =
-                    callee_owner.unwrap_or_else(|| (0, trace_service.clone()));
-                let outcome = match &result {
-                    Ok(_) => crate::trace::Outcome::Ok,
-                    Err(err) => {
-                        let code = crate::classify_error_code(err.as_ref(), "iface_error");
-                        crate::trace::Outcome::Err(code.into_owned().into_boxed_str())
-                    }
-                };
-                store.record_trace(crate::trace::TraceRecord {
-                    ts_ms: crate::trace::now_ms(),
-                    name: format!("{trace_service}.{trace_method}").into_boxed_str(),
-                    call_id: 0,
-                    parent_call_id: 0,
+            let entered_provider = if traced || has_interceptors {
+                Some(Arc::new(std::sync::atomic::AtomicBool::new(false)))
+            } else {
+                None
+            };
+            let mut settlement = if traced || has_interceptors {
+                Some(CallSettlementGuard {
+                    store: store.clone(),
+                    iface: Arc::clone(&iface),
+                    call_variant_slot: Arc::clone(&call_variant_slot),
+                    name: format!("{trace_service}.{trace_method}"),
+                    call_id,
+                    parent_call_id,
                     caller_uid,
                     callee_uid,
-                    callee_plugin: callee_plugin.into_boxed_str(),
-                    correlation_id: corr,
-                    variant_sha256,
-                    elapsed: started.elapsed(),
-                    outcome,
-                });
+                    callee_plugin: callee_plugin.clone(),
+                    correlation_id: check_correlation.clone(),
+                    started,
+                    traced,
+                    record_native,
+                    interceptors: interceptors.clone(),
+                    invocation: invocation.clone(),
+                    entered_provider: entered_provider.clone().unwrap(),
+                    settled: false,
+                })
+            } else {
+                None
+            };
+            let effective_args =
+                if let (Some(chain), Some(inv)) = (interceptors.as_deref(), invocation.as_ref()) {
+                    let cancel_tok = call_ctx.cancel();
+                    match crate::interceptor::run_before_interceptors(chain, inv, args, cancel_tok)
+                        .await
+                    {
+                        Ok(next) => next,
+                        Err(payload) => {
+                            let code = payload.code.as_str();
+                            let code_str = if code.is_empty() { "iface_error" } else { code };
+                            if let Some(g) = settlement.as_mut() {
+                                g.settle(crate::trace::Outcome::Err(code_str.into()), true);
+                            }
+                            return Err(payload);
+                        }
+                    }
+                } else {
+                    args
+                };
+
+            if let Some(flag) = entered_provider.as_ref() {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            let result = iface
+                .call(call_ctx, trace_method.clone(), effective_args)
+                .await;
+            let outcome = match &result {
+                Ok(_) => crate::trace::Outcome::Ok,
+                Err(err) => {
+                    let code = crate::classify_error_code(err.as_ref(), "iface_error");
+                    crate::trace::Outcome::Err(code.into_owned().into_boxed_str())
+                }
+            };
+            if let Some(g) = settlement.as_mut() {
+                g.settle(outcome, false);
             }
             result
         });
@@ -1093,8 +1095,9 @@ impl Context {
             completed: false,
             inner,
         });
-        if traced || correlation_id.is_some() {
-            crate::trace::scope_caller(future, caller_uid, correlation_id)
+        let span_id = if traced && trace_native { call_id } else { 0 };
+        if traced || has_interceptors || correlation_id.is_some() || span_id != 0 {
+            crate::trace::scope_caller_with_span(future, caller_uid, correlation_id, span_id)
         } else {
             future
         }
@@ -1126,75 +1129,29 @@ impl Context {
         args: Config,
         opts: CallOptions,
     ) -> Result<crate::AsyncStream> {
-        let traced = self.store.has_trace_sink();
-        let started = std::time::Instant::now();
-        let correlation_id = self
-            .correlation_id
-            .clone()
-            .or_else(crate::trace::current_correlation_id);
-        let caller = self.caller_identity();
-        if self.store.has_call_auth_hook() {
-            if let Err(err) = self.store.authorize_call(&caller, service, method) {
-                if traced {
-                    self.store.record_trace(crate::trace::failed(
-                        format!("{service}.{method}"),
-                        caller.fiber_uid,
-                        correlation_id,
-                        service,
-                        "host_unauthorized",
-                        started,
-                    ));
-                }
-                return Err(err as crate::Error);
-            }
-        }
-        let caller_uid = self
-            .fiber_opt()
-            .map(|fiber| fiber.uid())
-            .unwrap_or_else(|| {
-                if self.has_attached_fiber() {
-                    crate::fiber::UID_DISPOSED
-                } else {
-                    crate::fiber::UID_ROOT
-                }
-            });
-        if opts
-            .cancel
-            .as_ref()
-            .is_some_and(crate::CancelToken::is_cancelled)
-        {
-            if traced {
-                self.store.record_trace(crate::trace::failed(
-                    format!("{service}.{method}"),
-                    caller_uid,
-                    correlation_id,
-                    service,
-                    "host_cancel",
-                    started,
-                ));
-            }
-            return Err(pre_dispatch_cancel_error(service, method));
-        }
-        let (iface, caller_meta, callee_fiber) = match self.iface_target_with_owner(service) {
-            Ok(triple) => triple,
-            Err(err) => {
-                if traced {
-                    self.store.record_trace(crate::trace::failed(
-                        format!("{service}.{method}"),
-                        caller_uid,
-                        correlation_id,
-                        service,
-                        "resolve_failed",
-                        started,
-                    ));
-                }
-                return Err(err);
-            }
-        };
+        let prepared = self.prepare_iface_call(service, method, opts, true)?;
+        let PreparedIfaceCall {
+            started,
+            traced,
+            has_interceptors,
+            correlation_id,
+            caller_uid,
+            callee_uid,
+            callee_plugin,
+            call_id,
+            parent_call_id,
+            iface,
+            cancel_slot,
+            call_variant_slot,
+            call_ctx,
+            invocation,
+        } = prepared;
+
         if let Err(err) = Self::check_iface_call(&iface, service, version, method) {
             if traced {
                 self.store.record_trace(crate::trace::failed(
                     format!("{service}.{method}"),
+                    parent_call_id,
                     caller_uid,
                     correlation_id,
                     service,
@@ -1225,6 +1182,7 @@ impl Context {
                 if traced {
                     self.store.record_trace(crate::trace::failed(
                         format!("{service}.{method}"),
+                        parent_call_id,
                         caller_uid,
                         correlation_id,
                         service,
@@ -1235,39 +1193,92 @@ impl Context {
                 return Err(Box::new(err));
             }
         }
-        let callee_gen = callee_fiber
-            .as_ref()
-            .map(|fiber| fiber.generation_cancel_token())
-            .filter(|token| !token.is_cancelled());
-        let callee_owner = callee_fiber
-            .as_ref()
-            .map(|fiber| (fiber.uid(), fiber.name().to_string()));
-        let cancel_slot = Arc::new(CallCancelSlot::new(opts.cancel, callee_gen));
-        let call_variant_slot = Arc::new(std::sync::OnceLock::new());
-        let call_ctx = CallContext {
-            caller_meta,
-            caller,
-            correlation_id: correlation_id.clone(),
-            cancel_slot: cancel_slot.clone(),
-            variant_sha256: Arc::clone(&call_variant_slot),
+        let interceptors = if has_interceptors {
+            Some(self.store.call_interceptors_snapshot())
+        } else {
+            None
         };
         let record_native = traced && iface.trace_native_calls();
-        let (callee_uid, callee_plugin) = callee_owner.unwrap_or_else(|| (0, service.to_string()));
         let trace_name = format!("{service}.{method}");
+        let entered_provider = if traced || has_interceptors {
+            Some(Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        } else {
+            None
+        };
+        let mut settlement = if traced || has_interceptors {
+            Some(CallSettlementGuard {
+                store: self.store.clone(),
+                iface: Arc::clone(&iface),
+                call_variant_slot: Arc::clone(&call_variant_slot),
+                name: trace_name.clone(),
+                call_id,
+                parent_call_id,
+                caller_uid,
+                callee_uid,
+                callee_plugin: callee_plugin.clone(),
+                correlation_id: correlation_id.clone(),
+                started,
+                traced,
+                record_native,
+                interceptors: interceptors.clone(),
+                invocation: invocation.clone(),
+                entered_provider: entered_provider.clone().unwrap(),
+                settled: false,
+            })
+        } else {
+            None
+        };
         let (sink, mut stream) = crate::StreamSink::new(iface.stream_window());
         let mut future: BoxFuture<Result<()>> = {
             let _caller_guard = crate::trace::enter_caller_uid(caller_uid);
             let _guard = correlation_id
                 .as_ref()
                 .map(|cid| crate::trace::enter_correlation(Some(cid.clone())));
-            iface.call_stream(call_ctx, method.to_string(), args, sink.clone())
+            let _span_guard =
+                (record_native && call_id != 0).then(|| crate::trace::enter_call_span(call_id));
+            if let (Some(chain), Some(inv)) = (interceptors.clone(), invocation.clone()) {
+                let iface_c = Arc::clone(&iface);
+                let method_owned = method.to_string();
+                let sink_c = sink.clone();
+                let entered_flag = entered_provider.clone();
+                Box::pin(async move {
+                    let cancel_tok = call_ctx.cancel();
+                    let effective_args = match crate::interceptor::run_before_interceptors(
+                        &chain, &inv, args, cancel_tok,
+                    )
+                    .await
+                    {
+                        Ok(next) => next,
+                        Err(payload) => return Err(payload as crate::Error),
+                    };
+                    if let Some(flag) = entered_flag.as_ref() {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    iface_c
+                        .call_stream(call_ctx, method_owned, effective_args, sink_c)
+                        .await
+                })
+            } else {
+                if let Some(flag) = entered_provider.as_ref() {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                }
+                iface.call_stream(call_ctx, method.to_string(), args, sink.clone())
+            }
         };
+        let span_id = if record_native { call_id } else { 0 };
         if traced
+            || has_interceptors
+            || span_id != 0
             || correlation_id.is_some()
             || caller_uid != crate::fiber::UID_ROOT
             || crate::trace::current_caller_uid() != caller_uid
         {
-            future = crate::trace::scope_caller(future, caller_uid, correlation_id.clone());
+            future = crate::trace::scope_caller_with_span(
+                future,
+                caller_uid,
+                correlation_id.clone(),
+                span_id,
+            );
         }
         // 提供者的前半段要**现在就跑到第一个挂起点**：同步实现的提供者（含一切跨 ABI 的）
         // 在这一步就把窗口填满；真异步的提供者交给运行时继续跑——消费者于是可以立刻
@@ -1276,51 +1287,27 @@ impl Context {
         let mut cx = std::task::Context::from_waker(waker);
         match future.as_mut().poll(&mut cx) {
             std::task::Poll::Ready(Ok(())) => {
-                if record_native {
-                    let outcome = match sink.failed_code() {
-                        Some(code) => crate::trace::Outcome::Err(code),
-                        None => crate::trace::Outcome::Ok,
-                    };
-                    self.store.record_trace(crate::trace::TraceRecord {
-                        ts_ms: crate::trace::now_ms(),
-                        name: trace_name.into_boxed_str(),
-                        call_id: 0,
-                        parent_call_id: 0,
-                        caller_uid,
-                        callee_uid,
-                        callee_plugin: callee_plugin.into_boxed_str(),
-                        correlation_id,
-                        variant_sha256: call_variant_slot
-                            .get()
-                            .cloned()
-                            .or_else(|| iface.variant_sha256()),
-                        elapsed: started.elapsed(),
-                        outcome,
-                    });
+                let outcome = match sink.failed_code() {
+                    Some(code) => crate::trace::Outcome::Err(code),
+                    None => crate::trace::Outcome::Ok,
+                };
+                if let Some(g) = settlement.as_mut() {
+                    g.entered_provider
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    g.settle(outcome, false);
                 }
                 stream.attach_call_cancel(cancel_slot);
                 Ok(stream)
             }
             // 同步失败：当场报错（流本身随 `stream` 的丢弃一起收场）。
             std::task::Poll::Ready(Err(err)) => {
-                if record_native {
-                    let code = crate::classify_error_code(err.as_ref(), "iface_error");
-                    self.store.record_trace(crate::trace::TraceRecord {
-                        ts_ms: crate::trace::now_ms(),
-                        name: trace_name.into_boxed_str(),
-                        call_id: 0,
-                        parent_call_id: 0,
-                        caller_uid,
-                        callee_uid,
-                        callee_plugin: callee_plugin.into_boxed_str(),
-                        correlation_id,
-                        variant_sha256: call_variant_slot
-                            .get()
-                            .cloned()
-                            .or_else(|| iface.variant_sha256()),
-                        elapsed: started.elapsed(),
-                        outcome: crate::trace::Outcome::Err(code.into_owned().into_boxed_str()),
-                    });
+                let code = crate::classify_error_code(err.as_ref(), "iface_error");
+                let outcome = crate::trace::Outcome::Err(code.into_owned().into_boxed_str());
+                if let Some(g) = settlement.as_mut() {
+                    let intercepted = !g
+                        .entered_provider
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    g.settle(outcome, intercepted);
                 }
                 Err(err)
             }
@@ -1331,23 +1318,8 @@ impl Context {
                         "提供者的流式实现还没就绪，而当前上下文没有绑定 fiber：\
                          无法把后台任务纳入生命周期",
                     );
-                    if record_native {
-                        self.store.record_trace(crate::trace::TraceRecord {
-                            ts_ms: crate::trace::now_ms(),
-                            name: trace_name.into_boxed_str(),
-                            call_id: 0,
-                            parent_call_id: 0,
-                            caller_uid,
-                            callee_uid,
-                            callee_plugin: callee_plugin.into_boxed_str(),
-                            correlation_id,
-                            variant_sha256: call_variant_slot
-                                .get()
-                                .cloned()
-                                .or_else(|| iface.variant_sha256()),
-                            elapsed: started.elapsed(),
-                            outcome: crate::trace::Outcome::Err(err.code().into()),
-                        });
+                    if let Some(g) = settlement.as_mut() {
+                        g.settle(crate::trace::Outcome::Err(err.code().into()), false);
                     }
                     sink.fail_error(err);
                     return Ok(stream);
@@ -1355,62 +1327,39 @@ impl Context {
                 let cancel = cancel_slot.full_token().child();
                 let task_cancel = cancel.clone();
                 let task_sink = sink.clone();
-                struct StreamTraceContext {
-                    store: Arc<Store>,
-                    iface: Arc<dyn crate::ExternService>,
-                    call_variant_slot: Arc<std::sync::OnceLock<Arc<str>>>,
-                    name: String,
-                    caller_uid: u64,
-                    callee_uid: u64,
-                    callee_plugin: String,
-                    correlation_id: Option<Arc<str>>,
-                    started: std::time::Instant,
-                }
-                let trace_ctx = if record_native {
-                    Some(StreamTraceContext {
-                        store: self.store.clone(),
-                        iface: Arc::clone(&iface),
-                        call_variant_slot: Arc::clone(&call_variant_slot),
-                        name: trace_name.clone(),
-                        caller_uid,
-                        callee_uid,
-                        callee_plugin: callee_plugin.clone(),
-                        correlation_id: correlation_id.clone(),
-                        started,
-                    })
-                } else {
-                    None
-                };
                 // 提供者任务归属于**调用点 fiber**：
                 // - 丢弃流 ⇒ `AsyncStream::drop` 发取消，不再让它跑副作用；
                 // - `App::close` / 卸载 ⇒ `Fiber::dispose_native_tasks` 取消并等待；
                 // - future 在后台任务中 panic ⇒ 守卫自动 `fail_error(StreamError::TaskAborted)`，避免静默变成 `Ok(None)` EOF。
+                //
+                // 用共享槽做可失败交接：若 `spawn_native_task` 失败并丢弃未启动的 future，
+                // 守卫仍归调用侧所有，不会误触发 `CallSettlementGuard::drop("host_cancel")`。
+                let shared_settlement = settlement
+                    .take()
+                    .map(|g| Arc::new(std::sync::Mutex::new(Some(g))));
+                let task_settlement = shared_settlement.clone();
                 if let Err(err) = fiber.spawn_native_task(cancel.clone(), async move {
                     struct StreamTaskPanicGuard {
                         sink: crate::StreamSink,
                         settled: bool,
-                        trace_ctx: Option<StreamTraceContext>,
+                        settlement: Option<Arc<std::sync::Mutex<Option<CallSettlementGuard>>>>,
                     }
                     impl StreamTaskPanicGuard {
-                        fn record(&mut self, outcome: crate::trace::Outcome) {
-                            if let Some(ctx) = self.trace_ctx.take() {
-                                ctx.store.record_trace(crate::trace::TraceRecord {
-                                    ts_ms: crate::trace::now_ms(),
-                                    name: ctx.name.into_boxed_str(),
-                                    call_id: 0,
-                                    parent_call_id: 0,
-                                    caller_uid: ctx.caller_uid,
-                                    callee_uid: ctx.callee_uid,
-                                    callee_plugin: ctx.callee_plugin.into_boxed_str(),
-                                    correlation_id: ctx.correlation_id,
-                                    variant_sha256: ctx
-                                        .call_variant_slot
-                                        .get()
-                                        .cloned()
-                                        .or_else(|| ctx.iface.variant_sha256()),
-                                    elapsed: ctx.started.elapsed(),
-                                    outcome,
-                                });
+                        fn settle_guard(
+                            &mut self,
+                            outcome: crate::trace::Outcome,
+                            force_intercepted: Option<bool>,
+                        ) {
+                            if let Some(slot) = self.settlement.take() {
+                                if let Some(mut g) =
+                                    slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                                {
+                                    let intercepted = force_intercepted.unwrap_or_else(|| {
+                                        !g.entered_provider
+                                            .load(std::sync::atomic::Ordering::Acquire)
+                                    });
+                                    g.settle(outcome, intercepted);
+                                }
                             }
                         }
                     }
@@ -1421,7 +1370,10 @@ impl Context {
                                     crate::StreamErrorKind::TaskAborted,
                                     "流式服务执行异常终止（panic 或任务被中止）",
                                 );
-                                self.record(crate::trace::Outcome::Err(err.code().into()));
+                                self.settle_guard(
+                                    crate::trace::Outcome::Err(err.code().into()),
+                                    None,
+                                );
                                 if !self.sink.is_finished() {
                                     self.sink.fail_error(err);
                                 }
@@ -1431,7 +1383,7 @@ impl Context {
                     let mut guard = StreamTaskPanicGuard {
                         sink: task_sink.clone(),
                         settled: false,
-                        trace_ctx,
+                        settlement: task_settlement,
                     };
                     // 取消是**已经发生的事实**时必须先结算：`select!` 默认随机轮询，
                     // 取消与结果同时就绪时可能先跑业务 future，让已经丢弃的流继续
@@ -1441,7 +1393,7 @@ impl Context {
                             crate::StreamErrorKind::Cancelled,
                             "流式调用已取消：调用方或生命周期已关闭",
                         );
-                        guard.record(crate::trace::Outcome::Err(err.code().into()));
+                        guard.settle_guard(crate::trace::Outcome::Err(err.code().into()), None);
                         task_sink.fail_error(err);
                         guard.settled = true;
                         return;
@@ -1453,7 +1405,10 @@ impl Context {
                                 crate::StreamErrorKind::Cancelled,
                                 "流式调用已取消：调用方或生命周期已关闭",
                             );
-                            guard.record(crate::trace::Outcome::Err(err.code().into()));
+                            guard.settle_guard(
+                                crate::trace::Outcome::Err(err.code().into()),
+                                None,
+                            );
                             task_sink.fail_error(err);
                             guard.settled = true;
                         }
@@ -1464,14 +1419,17 @@ impl Context {
                                         Some(code) => crate::trace::Outcome::Err(code),
                                         None => crate::trace::Outcome::Ok,
                                     };
-                                    guard.record(outcome);
+                                    guard.settle_guard(outcome, Some(false));
                                 }
                                 Err(err) => {
                                     let code =
                                         crate::classify_error_code(err.as_ref(), "iface_error");
-                                    guard.record(crate::trace::Outcome::Err(
-                                        code.into_owned().into_boxed_str(),
-                                    ));
+                                    guard.settle_guard(
+                                        crate::trace::Outcome::Err(
+                                            code.into_owned().into_boxed_str(),
+                                        ),
+                                        None,
+                                    );
                                     task_sink.fail_error(err);
                                 }
                             }
@@ -1483,23 +1441,16 @@ impl Context {
                         crate::StreamErrorKind::LifecycleUnavailable,
                         format!("流式调用无法绑定到生命周期: {err}"),
                     );
-                    if record_native {
-                        self.store.record_trace(crate::trace::TraceRecord {
-                            ts_ms: crate::trace::now_ms(),
-                            name: trace_name.into_boxed_str(),
-                            call_id: 0,
-                            parent_call_id: 0,
-                            caller_uid,
-                            callee_uid,
-                            callee_plugin: callee_plugin.into_boxed_str(),
-                            correlation_id,
-                            variant_sha256: call_variant_slot
-                                .get()
-                                .cloned()
-                                .or_else(|| iface.variant_sha256()),
-                            elapsed: started.elapsed(),
-                            outcome: crate::trace::Outcome::Err(stream_err.code().into()),
-                        });
+                    if let Some(slot) = shared_settlement {
+                        if let Some(mut g) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                            let intercepted = !g
+                                .entered_provider
+                                .load(std::sync::atomic::Ordering::Acquire);
+                            g.settle(
+                                crate::trace::Outcome::Err(stream_err.code().into()),
+                                intercepted,
+                            );
+                        }
                     }
                     sink.fail_error(stream_err);
                     return Ok(stream);
@@ -1509,6 +1460,146 @@ impl Context {
                 Ok(stream)
             }
         }
+    }
+
+    fn prepare_iface_call(
+        self: &Ctx,
+        service: &str,
+        method: &str,
+        opts: CallOptions,
+        is_stream: bool,
+    ) -> Result<PreparedIfaceCall> {
+        let traced = self.store.has_trace_sink();
+        let has_interceptors = self.store.has_call_interceptors();
+        let started = std::time::Instant::now();
+        let correlation_id = self
+            .correlation_id
+            .clone()
+            .or_else(crate::trace::current_correlation_id);
+        let parent_call_id = if traced || has_interceptors {
+            crate::trace::current_call_id()
+        } else {
+            0
+        };
+        let caller = self.caller_identity();
+        if self.store.has_call_auth_hook() {
+            if let Err(err) = self.store.authorize_call(&caller, service, method) {
+                if traced {
+                    self.store.record_trace(crate::trace::failed(
+                        format!("{service}.{method}"),
+                        parent_call_id,
+                        caller.fiber_uid,
+                        correlation_id,
+                        service,
+                        "host_unauthorized",
+                        started,
+                    ));
+                }
+                return Err(err as crate::Error);
+            }
+        }
+        let caller_uid = self
+            .fiber_opt()
+            .map(|fiber| fiber.uid())
+            .unwrap_or_else(|| {
+                if self.has_attached_fiber() {
+                    crate::fiber::UID_DISPOSED
+                } else {
+                    crate::fiber::UID_ROOT
+                }
+            });
+        if opts
+            .cancel
+            .as_ref()
+            .is_some_and(crate::CancelToken::is_cancelled)
+        {
+            if traced {
+                self.store.record_trace(crate::trace::failed(
+                    format!("{service}.{method}"),
+                    parent_call_id,
+                    caller_uid,
+                    correlation_id,
+                    service,
+                    "host_cancel",
+                    started,
+                ));
+            }
+            return Err(pre_dispatch_cancel_error(service, method));
+        }
+        let (iface, caller_meta, callee_fiber) = match self.iface_target_with_owner(service) {
+            Ok(triple) => triple,
+            Err(err) => {
+                if traced {
+                    self.store.record_trace(crate::trace::failed(
+                        format!("{service}.{method}"),
+                        parent_call_id,
+                        caller_uid,
+                        correlation_id,
+                        service,
+                        "resolve_failed",
+                        started,
+                    ));
+                }
+                return Err(err);
+            }
+        };
+        let callee_gen = callee_fiber
+            .as_ref()
+            .map(|fiber| fiber.generation_cancel_token())
+            .filter(|token| !token.is_cancelled());
+        let (callee_uid, callee_plugin) = callee_fiber
+            .as_ref()
+            .map(|fiber| (fiber.uid(), fiber.name().to_string()))
+            .unwrap_or_else(|| (0, service.to_string()));
+        let call_id = if traced || has_interceptors {
+            self.store.alloc_native_call_id()
+        } else {
+            0
+        };
+        let cancel_slot = Arc::new(CallCancelSlot::new(opts.cancel, callee_gen));
+        let call_variant_slot = Arc::new(std::sync::OnceLock::new());
+        let invocation = if has_interceptors {
+            Some(crate::CallInvocation {
+                service: Arc::from(service),
+                version: iface.version(),
+                method: Arc::from(method),
+                is_stream,
+                call_id,
+                parent_call_id,
+                caller: caller.clone(),
+                callee_uid,
+                callee_plugin: Arc::from(callee_plugin.as_str()),
+                correlation_id: correlation_id.clone(),
+                caller_meta: caller_meta.clone(),
+            })
+        } else {
+            None
+        };
+        let call_ctx = CallContext {
+            caller_meta,
+            caller,
+            correlation_id: correlation_id.clone(),
+            call_id,
+            parent_call_id,
+            cancel_slot: cancel_slot.clone(),
+            variant_sha256: Arc::clone(&call_variant_slot),
+        };
+        Ok(PreparedIfaceCall {
+            started,
+            traced,
+            has_interceptors,
+            correlation_id,
+            caller_uid,
+            callee_uid,
+            callee_plugin,
+            call_id,
+            parent_call_id,
+            iface,
+            cancel_slot,
+            call_variant_slot,
+            call_ctx,
+            invocation,
+        })
     }
 
     /// 解析一个可调用服务，并算出**调用点**的合并元数据及提供方 fiber。
@@ -1862,5 +1953,84 @@ impl Context {
         self.fiber_opt()
             .map(|f| f.state() == FiberState::Active)
             .unwrap_or(false)
+    }
+}
+
+struct CallSettlementGuard {
+    store: Arc<Store>,
+    iface: Arc<dyn crate::ExternService>,
+    call_variant_slot: Arc<std::sync::OnceLock<Arc<str>>>,
+    name: String,
+    call_id: u64,
+    parent_call_id: u64,
+    caller_uid: u64,
+    callee_uid: u64,
+    callee_plugin: String,
+    correlation_id: Option<Arc<str>>,
+    started: std::time::Instant,
+    traced: bool,
+    record_native: bool,
+    interceptors: Option<Vec<Arc<dyn crate::CallInterceptor>>>,
+    invocation: Option<crate::CallInvocation>,
+    entered_provider: Arc<std::sync::atomic::AtomicBool>,
+    settled: bool,
+}
+
+impl CallSettlementGuard {
+    fn settle(&mut self, outcome: crate::trace::Outcome, intercepted_before_provider: bool) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        let elapsed = self.started.elapsed();
+        if let (Some(chain), Some(inv)) = (self.interceptors.as_deref(), self.invocation.as_ref()) {
+            crate::interceptor::run_after_interceptors(chain, inv, &outcome, elapsed);
+        }
+        let should_trace = if intercepted_before_provider {
+            self.traced
+        } else {
+            self.record_native
+        };
+        if should_trace {
+            let variant_sha256 = if intercepted_before_provider {
+                None
+            } else {
+                self.call_variant_slot
+                    .get()
+                    .cloned()
+                    .or_else(|| self.iface.variant_sha256())
+            };
+            let corr = self
+                .correlation_id
+                .clone()
+                .or_else(crate::trace::current_correlation_id);
+            self.store.record_trace(crate::trace::TraceRecord {
+                ts_ms: crate::trace::now_ms(),
+                name: std::mem::take(&mut self.name).into_boxed_str(),
+                call_id: self.call_id,
+                parent_call_id: self.parent_call_id,
+                caller_uid: self.caller_uid,
+                callee_uid: self.callee_uid,
+                callee_plugin: std::mem::take(&mut self.callee_plugin).into_boxed_str(),
+                correlation_id: corr,
+                variant_sha256,
+                elapsed,
+                outcome,
+            });
+        }
+    }
+}
+
+impl Drop for CallSettlementGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            let intercepted = !self
+                .entered_provider
+                .load(std::sync::atomic::Ordering::Acquire);
+            self.settle(
+                crate::trace::Outcome::Err("host_cancel".into()),
+                intercepted,
+            );
+        }
     }
 }

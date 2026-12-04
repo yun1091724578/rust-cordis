@@ -110,5 +110,6 @@ jobs:
           --package rust-cordis-abi
           --package rust-cordis-core
           --package rust-cordis-host
+          --package rust-cordis-process
           --package rust-cordis-sdk
           --all-features

@@ -1685,25 +1685,14 @@ fn scope_push(handle: u64, dispatch_id: u64) -> ScopeGuard {
     ScopeGuard
 }
 
-// 调用作用域（ADR 0009 §2.2）：**只由有记录的 iface 跳维护**，与上面的取消作用域分开。
-// 事件 / waterfall / 流只压 DISPATCH_SCOPE，不压这一条，避免父指向无记录的 id。
-thread_local! {
-    static CALL_SCOPE: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
+// 调用作用域（ADR 0009 §2.2 + ADR 0014 平面一）：统一复用 `cordis_core` 的活跃调用 Span 栈，
+// 使 T1/T2/T3 跨载体调用与 `spawn_scoped` 任务自然串成完整父子调用树。
 fn call_scope_top() -> Option<u64> {
-    CALL_SCOPE.with(|scope| scope.borrow().last().copied())
+    let id = cordis_core::current_call_id();
+    (id != 0).then_some(id)
 }
 
-struct CallScopeGuard;
-
-impl Drop for CallScopeGuard {
-    fn drop(&mut self) {
-        CALL_SCOPE.with(|scope| {
-            scope.borrow_mut().pop();
-        });
-    }
-}
+struct CallScopeGuard(#[allow(dead_code)] cordis_core::CallSpanGuard);
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -1713,8 +1702,7 @@ fn now_ms() -> u64 {
 }
 
 fn call_scope_push(call_id: u64) -> CallScopeGuard {
-    CALL_SCOPE.with(|scope| scope.borrow_mut().push(call_id));
-    CallScopeGuard
+    CallScopeGuard(cordis_core::enter_call_span(call_id))
 }
 
 /// 给一条**出站派发**的 future 打上作用域：每次 poll 期间栈顶就是它，于是这次

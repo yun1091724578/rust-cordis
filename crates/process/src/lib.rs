@@ -13,6 +13,8 @@
 pub mod blocking;
 #[cfg(feature = "host")]
 pub mod os_job;
+#[cfg(feature = "host")]
+pub mod sandbox;
 pub mod schema;
 #[cfg(feature = "host")]
 pub mod service;
@@ -30,19 +32,24 @@ pub use os_job::{
     apply_filtered_env, default_safe_env_allowlist, is_allowed_env_name, is_sensitive_env_name,
     kill_process_tree, strip_windows_verbatim_prefix, JobLimits, ManagedChild,
 };
-pub use schema::{validate_json_schema, MethodIoSchema};
+#[cfg(feature = "host")]
+pub use sandbox::{
+    DefaultProcessLauncher, LaunchedProcess, ProcessLauncher, SandboxCapabilities,
+    SandboxEnforcement, SandboxPolicy,
+};
+pub use schema::{validate_json_schema, validate_json_schema_definition, MethodIoSchema};
 #[cfg(feature = "host")]
 pub use service::{ProcessPlugin, ProcessService, ProcessServiceConfig};
 #[cfg(feature = "host")]
 pub use supervisor::{
-    WorkerSpec, WorkerSupervisor, DEFAULT_BACKOFF_BASE_MS, DEFAULT_BACKOFF_MAX_MS,
+    WorkerCallMeta, WorkerSpec, WorkerSupervisor, DEFAULT_BACKOFF_BASE_MS, DEFAULT_BACKOFF_MAX_MS,
     DEFAULT_CIRCUIT_COOLDOWN_MS, DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_HEARTBEAT_INTERVAL_MS,
     DEFAULT_HEARTBEAT_TIMEOUT_MS, DEFAULT_MAX_RESTARTS_IN_WINDOW, DEFAULT_RESTART_WINDOW_MS,
     DEFAULT_SHUTDOWN_GRACE_MS,
 };
 pub use wire::{
     read_bounded_line, sha256_file_hex, BoundedLine, HostToWorker, WireCallerIdentity,
-    WireErrorCodes, WireErrorPayload, WorkerHello, WorkerToHost, DEFAULT_MAX_FRAME_BYTES,
-    DEFAULT_WIRE_PROTOCOL_VERSION, MAX_ALLOWED_FRAME_BYTES,
+    WireErrorCodes, WireErrorPayload, WorkerHello, WorkerToHost, CAPABILITY_STREAM,
+    DEFAULT_MAX_FRAME_BYTES, DEFAULT_WIRE_PROTOCOL_VERSION, MAX_ALLOWED_FRAME_BYTES,
 };
 pub use worker::{run_stdio_worker, run_stdio_worker_io, StdioWorkerHandler, WorkerRequest};

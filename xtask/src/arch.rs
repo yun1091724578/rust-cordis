@@ -159,6 +159,7 @@ pub fn check_repo(repo_root: &Path) -> Vec<String> {
     violations.extend(check_markdown_doc_links(repo_root));
     violations.extend(check_workspace_module_boundaries(repo_root));
     violations.extend(check_host_source_loader_boundary(repo_root));
+    violations.extend(check_t2_host_frozen_ratchet(repo_root));
     violations
 }
 
@@ -1938,6 +1939,118 @@ fn has_standalone_loader_path(line: &str) -> bool {
     false
 }
 
+/// T2 载体（`rust-cordis-host`）冻结维护期 ratchet：
+/// - `[dependencies]` 仅允许白名单内已有依赖，禁止新增依赖扩张特性；
+/// - `crates/host/src/**/*.rs` 文件数与总行数受上限锁死（仅允许安全/缺陷维护）。
+const T2_HOST_FROZEN_ALLOWED_DEPS: &[&str] = &[
+    "cordis-core",
+    "cordis-abi",
+    "serde",
+    "serde_json",
+    "serde_yaml",
+    "unsafe-libyaml",
+    "tokio",
+    "dhat",
+    "semver",
+];
+const T2_HOST_MAX_SRC_FILES: usize = 24;
+const T2_HOST_MAX_SRC_LINES: usize = 30_200;
+
+fn parse_direct_dependencies_section(toml_text: &str) -> Vec<String> {
+    let mut deps = Vec::new();
+    let mut in_deps = false;
+    for raw_line in toml_text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_deps = line == "[dependencies]";
+            continue;
+        }
+        if in_deps {
+            if let Some((key, _)) = line.split_once('=') {
+                let name = key.trim().trim_matches('"');
+                if !name.is_empty() {
+                    deps.push(name.to_string());
+                }
+            }
+        }
+    }
+    deps
+}
+
+fn check_t2_host_frozen_ratchet(repo_root: &Path) -> Vec<String> {
+    check_t2_host_frozen_ratchet_with_limits(
+        repo_root,
+        T2_HOST_FROZEN_ALLOWED_DEPS,
+        T2_HOST_MAX_SRC_FILES,
+        T2_HOST_MAX_SRC_LINES,
+    )
+}
+
+fn check_t2_host_frozen_ratchet_with_limits(
+    repo_root: &Path,
+    allowed_deps: &[&str],
+    max_src_files: usize,
+    max_src_lines: usize,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let manifest = repo_root.join("crates/host/Cargo.toml");
+    let src_dir = repo_root.join("crates/host/src");
+
+    match std::fs::read_to_string(&manifest) {
+        Ok(text) => {
+            for dep in parse_direct_dependencies_section(&text) {
+                if !allowed_deps.contains(&dep.as_str()) {
+                    violations.push(format!(
+                        "T2 host 冻结守卫：`crates/host/Cargo.toml` 禁止新增依赖 `{dep}`（T2 处于冻结维护期）"
+                    ));
+                }
+            }
+        }
+        Err(err) => {
+            violations.push(format!(
+                "T2 host 冻结守卫：读取 {} 失败（fail closed）：{err}",
+                manifest.display()
+            ));
+        }
+    }
+
+    if !src_dir.is_dir() {
+        violations
+            .push("T2 host 冻结守卫：未发现 `crates/host/src/` 目录（fail closed）".to_string());
+        return violations;
+    }
+
+    let (files, dir_errors) = collect_rs_files(&src_dir);
+    violations.extend(dir_errors);
+    if files.len() > max_src_files {
+        violations.push(format!(
+            "T2 host 冻结守卫：`crates/host/src` 源文件数为 {}，超过冻结上限 {max_src_files}",
+            files.len()
+        ));
+    }
+
+    let mut total_lines = 0usize;
+    for path in &files {
+        match std::fs::read_to_string(path) {
+            Ok(text) => total_lines += text.lines().count(),
+            Err(err) => violations.push(format!(
+                "T2 host 冻结守卫：读取 {} 失败：{err}",
+                path.display()
+            )),
+        }
+    }
+    if total_lines > max_src_lines {
+        violations.push(format!(
+            "T2 host 冻结守卫：`crates/host/src` 总行数为 {total_lines}，超过冻结上限 {max_src_lines}"
+        ));
+    }
+
+    violations
+}
+
 /// `source-loader` 单向边界规则：`host::source` 禁止反向依赖 `loader`（fail-closed）。
 fn check_host_source_loader_boundary(repo_root: &Path) -> Vec<String> {
     let source_rs = repo_root.join("crates/host/src/source.rs");
@@ -3005,6 +3118,55 @@ version = "0.1.3"
                 .iter()
                 .any(|p| p.contains("crates/host/src/source.rs:2:")),
             "内联 crate::loader 引用必须被拦截：{bad_inline_problems:?}"
+        );
+    }
+
+    #[test]
+    fn t2_host_frozen_ratchet_rejects_new_deps_new_files_and_loc_growth() {
+        // 1. 真实仓库必须通过冻结守卫
+        let real_problems = check_t2_host_frozen_ratchet(&crate::inventory::repo_root());
+        assert!(
+            real_problems.is_empty(),
+            "真实仓库应通过 T2 host 冻结守卫：{real_problems:?}"
+        );
+
+        // 2. 正例
+        let good = TempDir::new("t2-frozen-good");
+        let good_src = good.path.join("crates/host/src");
+        std::fs::create_dir_all(&good_src).unwrap();
+        std::fs::write(
+            good.path.join("crates/host/Cargo.toml"),
+            "[package]\nname = \"rust-cordis-host\"\n\n[dependencies]\ncordis-core = \"0.2\"\n",
+        )
+        .unwrap();
+        std::fs::write(good_src.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+        assert!(
+            check_t2_host_frozen_ratchet_with_limits(&good.path, &["cordis-core"], 1, 5).is_empty()
+        );
+
+        // 3. 负例：新增依赖 + 新增文件 + 超出 LOC 上限必须全部被拦截
+        let bad = TempDir::new("t2-frozen-bad");
+        let bad_src = bad.path.join("crates/host/src");
+        std::fs::create_dir_all(&bad_src).unwrap();
+        std::fs::write(
+            bad.path.join("crates/host/Cargo.toml"),
+            "[package]\nname = \"rust-cordis-host\"\n\n[dependencies]\ncordis-core = \"0.2\"\nreqwest = \"0.12\"\n",
+        )
+        .unwrap();
+        std::fs::write(bad_src.join("lib.rs"), "a\nb\nc\nd\n").unwrap();
+        std::fs::write(bad_src.join("extra.rs"), "e\nf\n").unwrap();
+        let problems = check_t2_host_frozen_ratchet_with_limits(&bad.path, &["cordis-core"], 1, 5);
+        assert!(
+            problems.iter().any(|p| p.contains("reqwest")),
+            "新增依赖必须被拦截：{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("源文件数")),
+            "新增源文件必须被拦截：{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("总行数")),
+            "超出行数上限必须被拦截：{problems:?}"
         );
     }
 }

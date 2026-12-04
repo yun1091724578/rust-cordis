@@ -87,6 +87,15 @@
 |---|---|---|
 | `App` | struct | `crates/core/src/lib.rs` |
 | `App::set_trace_sink` | fn | `crates/core/src/lib.rs` |
+| `App::add_call_interceptor` | fn | `crates/core/src/lib.rs` |
+| `CallInterceptor` | trait | `crates/core/src/interceptor.rs` |
+| `CallInvocation` | struct | `crates/core/src/interceptor.rs` |
+| `InterceptDecision` | enum | `crates/core/src/interceptor.rs` |
+| `CallContext::call_id` | fn | `crates/core/src/context.rs` |
+| `CallContext::parent_call_id` | fn | `crates/core/src/context.rs` |
+| `current_call_id` | fn | `crates/core/src/trace.rs` |
+| `enter_call_span` | fn | `crates/core/src/trace.rs` |
+| `scope_call_span` | fn | `crates/core/src/trace.rs` |
 | `App::set_lifecycle_policy` | fn | `crates/core/src/lib.rs` |
 | `App::lifecycle_policy` | fn | `crates/core/src/lib.rs` |
 | `App::close_with_report` | fn | `crates/core/src/lib.rs` |
@@ -289,6 +298,28 @@
 | `merge_effective_inject` | fn | `crates/host/src/patch.rs` |
 | `service` | attribute macro | `crates/macros/src/lib.rs` |
 | `service_impl` | attribute macro | `crates/macros/src/lib.rs` |
+| `ProcessServiceConfig` | struct | `crates/process/src/service.rs` |
+| `ProcessService` | struct | `crates/process/src/service.rs` |
+| `ProcessPlugin` | struct | `crates/process/src/service.rs` |
+| `WorkerSpec` | struct | `crates/process/src/supervisor.rs` |
+| `WorkerSupervisor` | struct | `crates/process/src/supervisor.rs` |
+| `JobLimits` | struct | `crates/process/src/os_job.rs` |
+| `MethodIoSchema` | struct | `crates/process/src/schema.rs` |
+| `validate_json_schema` | fn | `crates/process/src/schema.rs` |
+| `HostToWorker` | enum | `crates/process/src/wire.rs` |
+| `WorkerToHost` | enum | `crates/process/src/wire.rs` |
+| `WireErrorPayload` | struct | `crates/process/src/wire.rs` |
+| `WireErrorCodes` | struct | `crates/process/src/wire.rs` |
+| `StdioWorkerHandler` | trait | `crates/process/src/worker.rs` |
+| `run_stdio_worker` | fn | `crates/process/src/worker.rs` |
+| `CAPABILITY_STREAM` | const | `crates/process/src/wire.rs` |
+| `WorkerCallMeta` | struct | `crates/process/src/supervisor.rs` |
+| `SandboxEnforcement` | enum | `crates/process/src/sandbox.rs` |
+| `SandboxPolicy` | struct | `crates/process/src/sandbox.rs` |
+| `SandboxCapabilities` | struct | `crates/process/src/sandbox.rs` |
+| `LaunchedProcess` | struct | `crates/process/src/sandbox.rs` |
+| `ProcessLauncher` | trait | `crates/process/src/sandbox.rs` |
+| `DefaultProcessLauncher` | struct | `crates/process/src/sandbox.rs` |
 
 ## 载荷格式
 

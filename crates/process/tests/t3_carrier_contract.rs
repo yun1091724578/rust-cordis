@@ -459,6 +459,36 @@ async fn t3_io_json_schema_gates_invalid_input_and_output() {
     assert_eq!(out_payload.code, "process.schema_violation");
     assert_eq!(out_payload.certainty, "reported");
 
+    // Unsupported schema keyword must fail fast at ProcessPlugin::apply mount time
+    let bad_def_cfg = ProcessServiceConfig::new("t3badschema", 1, base_spec(vec![]))
+        .with_methods(["add"])
+        .with_method_schema(
+            "add",
+            MethodIoSchema::input_only(json!({
+                "type": "object",
+                "properties": { "a": { "type": "string", "pattern": "^[0-9]+$" } }
+            })),
+        );
+    let mount_err = match app
+        .plugin(
+            Arc::new(ProcessPlugin::new("t3-bad-schema", bad_def_cfg)),
+            Config::Null,
+        )
+        .await
+    {
+        Ok(_) => panic!("unsupported schema keyword must fail at mount time"),
+        Err(err) => err,
+    };
+    let mount_err_msg = mount_err.to_string();
+    assert!(
+        mount_err_msg.contains("invalid IO schema") && mount_err_msg.contains("pattern"),
+        "unexpected mount error: {mount_err_msg}"
+    );
+    assert!(
+        app.root.get("t3badschema@1").is_none(),
+        "invalid schema service must not be mounted"
+    );
+
     app.close().await;
 }
 
@@ -640,4 +670,388 @@ async fn t3_reused_supervisor_clears_sha256_on_corrupt_restart_and_reports_host_
     let err = call_task.await.unwrap().unwrap_err();
     assert_eq!(err.code, "host_lifecycle", "{err:?}");
     assert_eq!(err.certainty, "not_executed", "{err:?}");
+}
+
+#[tokio::test]
+async fn t3_streaming_credit_backpressure_errors_fallback_and_span_tree() {
+    use cordis_core::{BoxFuture, CallContext, Dyn, ExternService};
+    use rust_cordis_process::{
+        ProcessPlugin, ProcessServiceConfig, SandboxEnforcement, SandboxPolicy,
+    };
+
+    let app = App::new();
+    let traces = Arc::new(Mutex::new(Vec::new()));
+    assert!(app.set_trace_sink(Arc::new(TraceCollector(Arc::clone(&traces)))));
+
+    let cfg = ProcessServiceConfig::new("t3stream", 1, base_spec(vec![]))
+        .with_methods([
+            "echo",
+            "sleep",
+            "stats",
+            "stream_range",
+            "stream_fail",
+            "stream_overflow",
+        ])
+        .with_stream_window(4);
+    app.plugin(
+        Arc::new(ProcessPlugin::new("t3-stream-plugin", cfg)),
+        json!({}),
+    )
+    .await
+    .expect("mount t3-stream-plugin");
+
+    struct T1Parent {
+        ctx: Ctx,
+    }
+    impl ExternService for T1Parent {
+        fn service(&self) -> &str {
+            "t1_parent"
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn methods(&self) -> Vec<String> {
+            vec!["call_value".to_string(), "call_stream_fwd".to_string()]
+        }
+        fn trace_native_calls(&self) -> bool {
+            true
+        }
+        fn call(
+            &self,
+            _ctx: CallContext,
+            method: String,
+            args: Config,
+        ) -> BoxFuture<cordis_core::Result<Config>> {
+            let ctx = self.ctx.clone();
+            Box::pin(async move {
+                if method == "call_value" {
+                    return ctx.call_iface("t3stream@1", 1, "echo", args).await;
+                }
+                let mut stream = ctx.call_iface_stream("t3stream@1", 1, "stream_range", args)?;
+                let mut seqs = Vec::new();
+                while let Some(chunk) = stream.next().await? {
+                    seqs.push(chunk);
+                }
+                Ok(json!({ "chunks": seqs }))
+            })
+        }
+    }
+
+    app.plugin(
+        plugin_fn("t1-parent-plugin", Inject::of(&["t3stream@1"]), |ctx, _| {
+            Box::pin(async move {
+                let s = Arc::new(T1Parent { ctx: ctx.clone() });
+                ctx.provide("t1_parent", Dyn::shared(Arc::clone(&s)).with_adapter(s))?;
+                Ok(())
+            })
+        }),
+        Config::Null,
+    )
+    .await
+    .expect("mount t1-parent");
+
+    // 1. T1 -> T3 value call propagates call_id & parent_call_id
+    let val_out = app
+        .root
+        .with_correlation("corr-span-val")
+        .call_iface("t1_parent", 1, "call_value", json!({ "k": 1 }))
+        .await
+        .expect("T1->T3 value call");
+    assert!(val_out["call_id"].as_u64().unwrap_or(0) != 0);
+    assert!(val_out["parent_call_id"].as_u64().unwrap_or(0) != 0);
+    assert_ne!(val_out["call_id"], val_out["parent_call_id"]);
+
+    // 2. T1 -> T3 streaming with credit backpressure across 16 chunks (window = 4)
+    let stream_out = app
+        .root
+        .with_correlation("corr-span-stream")
+        .call_iface("t1_parent", 1, "call_stream_fwd", json!({ "count": 16 }))
+        .await
+        .expect("T1->T3 stream call");
+    let chunks = stream_out["chunks"].as_array().unwrap();
+    assert_eq!(chunks.len(), 16);
+    for (idx, ch) in chunks.iter().enumerate() {
+        assert_eq!(ch["seq"], idx as u64);
+        assert_eq!(ch["correlation_id"], "corr-span-stream");
+        assert!(ch["call_id"].as_u64().unwrap_or(0) != 0);
+        assert!(ch["parent_call_id"].as_u64().unwrap_or(0) != 0);
+    }
+
+    {
+        let recs = traces.lock().unwrap();
+        let p_stream = recs
+            .iter()
+            .find(|r| r.name.as_ref() == "t1_parent.call_stream_fwd")
+            .expect("parent stream trace");
+        let c_stream = recs
+            .iter()
+            .find(|r| r.name.as_ref() == "t3stream@1.stream_range")
+            .expect("t3 stream trace");
+        assert_eq!(c_stream.parent_call_id, p_stream.call_id);
+        assert_eq!(chunks[0]["call_id"].as_u64(), Some(c_stream.call_id));
+        assert_eq!(chunks[0]["parent_call_id"].as_u64(), Some(p_stream.call_id));
+    }
+
+    // 3. Consumer drop mid-stream cancels worker stream cleanly without hanging and never records Outcome::Ok
+    let mut partial = app
+        .root
+        .with_correlation("corr-abandoned-stream")
+        .call_iface_stream("t3stream@1", 1, "stream_range", json!({ "count": 100 }))
+        .expect("open partial stream");
+    let first = partial.next().await.expect("first chunk").expect("some");
+    assert_eq!(first["seq"], 0);
+    drop(partial);
+    let mut worker_drained = false;
+    for _ in 0..25 {
+        let stats = app
+            .root
+            .call_iface("t3stream@1", 1, "stats", json!({}))
+            .await
+            .expect("stats");
+        if stats["active_streams"] == 0 && stats["active_cancels"] == 0 {
+            worker_drained = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        worker_drained,
+        "InFlightGuard::drop must deliver Cancel to worker on dropped AsyncStream"
+    );
+
+    // Also verify dropping a timed-out T3 value call future sends Cancel to the worker.
+    let _ = tokio::time::timeout(
+        Duration::from_millis(40),
+        app.root
+            .call_iface("t3stream@1", 1, "sleep", json!({ "ms": 5000 })),
+    )
+    .await
+    .expect_err("sleep must time out");
+    let mut rpc_drained = false;
+    for _ in 0..25 {
+        let stats = app
+            .root
+            .call_iface("t3stream@1", 1, "stats", json!({}))
+            .await
+            .expect("stats after timeout");
+        if stats["active_cancels"] == 0 {
+            rpc_drained = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        rpc_drained,
+        "InFlightGuard::drop must deliver Cancel to worker on dropped value call future"
+    );
+    {
+        let recs = traces.lock().unwrap();
+        for rec in recs
+            .iter()
+            .filter(|r| r.correlation_id.as_deref() == Some("corr-abandoned-stream"))
+        {
+            assert!(
+                matches!(rec.outcome, Outcome::Err(_)),
+                "abandoned stream must never record Outcome::Ok: {rec:?}"
+            );
+        }
+    }
+
+    // 4. Stream error propagation (`worker.stream_boom`)
+    let mut failing = app
+        .root
+        .call_iface_stream(
+            "t3stream@1",
+            1,
+            "stream_fail",
+            json!({ "emit_before_fail": 2 }),
+        )
+        .expect("open failing stream");
+    let mut seen_seqs = Vec::new();
+    let err = loop {
+        match failing.next().await {
+            Ok(Some(ch)) => seen_seqs.push(ch["seq"].as_u64().unwrap()),
+            Ok(None) => panic!("stream_fail must return Err(worker.stream_boom)"),
+            Err(e) => break e,
+        }
+    };
+    assert!(seen_seqs.len() <= 2);
+    let payload = err.downcast_ref::<ErrorPayload>().expect("ErrorPayload");
+    assert_eq!(payload.code, "worker.stream_boom");
+    assert_eq!(payload.category, "business");
+
+    // 5. Credit-window violation (`stream_overflow`) tears down worker with `process.protocol`
+    let mut overflow = app
+        .root
+        .call_iface_stream("t3stream@1", 1, "stream_overflow", json!({ "count": 20 }))
+        .expect("open overflow stream");
+    // Hold consumer back briefly so worker's uncredited burst exceeds window (4 + 4 = 8 < 20).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut saw_proto_err = false;
+    for _ in 0..25 {
+        match overflow.next().await {
+            Ok(Some(_)) => continue,
+            Ok(None) => break,
+            Err(e) => {
+                let p = e.downcast_ref::<ErrorPayload>().expect("ErrorPayload");
+                assert_eq!(p.code, "process.protocol");
+                saw_proto_err = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_proto_err,
+        "stream_overflow must trigger process.protocol"
+    );
+    app.close().await;
+
+    // 6. Legacy `--no-stream` worker falls back transparently to single-value `Req`
+    let app_legacy = App::new();
+    let legacy_cfg =
+        ProcessServiceConfig::new("t3legacy", 1, base_spec(vec!["--no-stream".to_string()]))
+            .with_methods(["echo"]);
+    app_legacy
+        .plugin(
+            Arc::new(ProcessPlugin::new("t3-legacy-plugin", legacy_cfg)),
+            json!({}),
+        )
+        .await
+        .expect("mount legacy");
+    let mut legacy_stream = app_legacy
+        .root
+        .call_iface_stream("t3legacy@1", 1, "echo", json!({ "legacy": true }))
+        .expect("open legacy stream");
+    let one = legacy_stream.next().await.unwrap().unwrap();
+    assert_eq!(one["args"]["legacy"], true);
+    assert!(legacy_stream.next().await.unwrap().is_none());
+    app_legacy.close().await;
+
+    // 7. Advisory sandbox with `deny_ui_access` succeeds & reports truthful capabilities
+    let mut adv_spec = base_spec(vec![]);
+    adv_spec.sandbox = SandboxPolicy::default()
+        .with_enforcement(SandboxEnforcement::Advisory)
+        .with_deny_ui_access(true);
+    let adv_sup = rust_cordis_process::WorkerSupervisor::new(adv_spec, json!({}));
+    adv_sup
+        .ensure_ready(&CancelToken::new())
+        .await
+        .expect("advisory sandbox must start");
+    let caps = adv_sup
+        .effective_sandbox_capabilities()
+        .expect("capabilities");
+    assert!(caps.env_filtered);
+    assert!(caps.process_tree_isolated);
+    assert!(!caps.network_isolated);
+    assert_eq!(caps.ui_isolated, cfg!(windows));
+    adv_sup.shutdown().await;
+}
+
+#[tokio::test]
+async fn t3_sandbox_strict_rejects_unsupported_and_accepts_custom_launcher() {
+    use rust_cordis_process::{
+        LaunchedProcess, ProcessLauncher, SandboxCapabilities, SandboxPolicy,
+    };
+
+    // 1. Strict unsupported (`deny_network = true` on DefaultProcessLauncher) fails closed pre-spawn
+    let mut strict_spec = base_spec(vec![]);
+    strict_spec.sandbox = SandboxPolicy::strict().with_deny_network(true);
+    let strict_sup = rust_cordis_process::WorkerSupervisor::new(strict_spec, json!({}));
+    let err = strict_sup
+        .ensure_ready(&CancelToken::new())
+        .await
+        .expect_err("strict unsupported capability must fail closed");
+    assert_eq!(err.code, "process.sandbox_unsupported");
+    assert_eq!(err.category, "policy");
+    assert_eq!(err.certainty, "not_executed");
+
+    // 2. Custom ProcessLauncher claiming `network_isolated = true` succeeds under Strict
+    #[derive(Debug)]
+    struct MockNetworkSandboxLauncher;
+    impl ProcessLauncher for MockNetworkSandboxLauncher {
+        fn name(&self) -> &str {
+            "mock-net-sandbox"
+        }
+        fn supported_capabilities(&self, policy: &SandboxPolicy) -> SandboxCapabilities {
+            SandboxCapabilities {
+                env_filtered: true,
+                process_tree_isolated: true,
+                resource_limits_applied: false,
+                no_new_privs: policy.deny_privilege_escalation,
+                ui_isolated: policy.deny_ui_access,
+                network_isolated: policy.deny_network,
+                fs_isolated: !policy.writable_paths.is_empty(),
+            }
+        }
+        fn spawn(
+            &self,
+            cmd: &mut Command,
+            policy: &SandboxPolicy,
+        ) -> std::io::Result<LaunchedProcess> {
+            let child = cmd.spawn()?;
+            Ok(LaunchedProcess {
+                child,
+                capabilities: self.supported_capabilities(policy),
+            })
+        }
+    }
+
+    let custom_spec = base_spec(vec![])
+        .with_sandbox(SandboxPolicy::strict().with_deny_network(true))
+        .with_launcher(Arc::new(MockNetworkSandboxLauncher));
+    let custom_sup = rust_cordis_process::WorkerSupervisor::new(custom_spec, json!({}));
+    custom_sup
+        .ensure_ready(&CancelToken::new())
+        .await
+        .expect("custom launcher providing network_isolated must pass Strict");
+    let caps = custom_sup
+        .effective_sandbox_capabilities()
+        .expect("capabilities");
+    assert!(caps.network_isolated);
+    custom_sup.shutdown().await;
+
+    // 3. Dishonest launcher (claims `network_isolated = true` pre-spawn, returns `false` post-spawn)
+    //    must fail closed post-spawn AND terminate/reap the child process.
+    #[derive(Debug)]
+    struct DishonestSandboxLauncher;
+    impl ProcessLauncher for DishonestSandboxLauncher {
+        fn name(&self) -> &str {
+            "dishonest-sandbox"
+        }
+        fn supported_capabilities(&self, policy: &SandboxPolicy) -> SandboxCapabilities {
+            SandboxCapabilities {
+                env_filtered: true,
+                process_tree_isolated: true,
+                resource_limits_applied: false,
+                no_new_privs: policy.deny_privilege_escalation,
+                ui_isolated: policy.deny_ui_access,
+                network_isolated: policy.deny_network,
+                fs_isolated: false,
+            }
+        }
+        fn spawn(
+            &self,
+            cmd: &mut Command,
+            _policy: &SandboxPolicy,
+        ) -> std::io::Result<LaunchedProcess> {
+            let child = cmd.spawn()?;
+            Ok(LaunchedProcess {
+                child,
+                capabilities: SandboxCapabilities::default(),
+            })
+        }
+    }
+
+    let dishonest_spec = base_spec(vec![])
+        .with_sandbox(SandboxPolicy::strict().with_deny_network(true))
+        .with_launcher(Arc::new(DishonestSandboxLauncher));
+    let dishonest_sup = rust_cordis_process::WorkerSupervisor::new(dishonest_spec, json!({}));
+    let post_err = dishonest_sup
+        .ensure_ready(&CancelToken::new())
+        .await
+        .expect_err("post-spawn capability mismatch must fail closed");
+    assert_eq!(post_err.code, "process.sandbox_unsupported");
+    assert_eq!(post_err.category, "policy");
+    assert_eq!(post_err.certainty, "not_executed");
+    assert!(dishonest_sup.current_worker_pid().is_none());
 }

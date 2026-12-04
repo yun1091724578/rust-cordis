@@ -1,7 +1,6 @@
-use rsi_substrate::t3_loop::{
-    discover_or_build_worker_artifacts, run_closed_loop, DecisionKind, RsiPolicy,
-};
+use rsi_substrate::t3_loop::{run_closed_loop, CandidateArtifacts, DecisionKind, RsiPolicy};
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -9,7 +8,14 @@ fn is_sha256_hex(s: &str) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t3_rsi_closed_loop_gate_canary_rollback_and_promote() {
-    let artifacts = discover_or_build_worker_artifacts().expect("discover worker binaries");
+    // Use Cargo-injected `CARGO_BIN_EXE_*` paths so integration tests never invoke nested `cargo build`.
+    let artifacts = CandidateArtifacts {
+        v1: PathBuf::from(env!("CARGO_BIN_EXE_t3-worker-v1")),
+        bad_contract: PathBuf::from(env!("CARGO_BIN_EXE_t3-worker-bad-contract")),
+        regressed: PathBuf::from(env!("CARGO_BIN_EXE_t3-worker-regressed")),
+        silent_wrong: PathBuf::from(env!("CARGO_BIN_EXE_t3-worker-silent-wrong")),
+        v3: PathBuf::from(env!("CARGO_BIN_EXE_t3-worker-v3")),
+    };
     let report = run_closed_loop(artifacts, RsiPolicy::default())
         .await
         .expect("run_closed_loop");

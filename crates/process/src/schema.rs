@@ -32,6 +32,162 @@ impl MethodIoSchema {
             output: Some(output),
         }
     }
+
+    /// Pre-validate both input and output schema definitions against the supported subset.
+    pub fn validate_definition(&self) -> std::result::Result<(), String> {
+        if let Some(input) = self.input.as_ref() {
+            validate_json_schema_definition(input).map_err(|e| format!("input schema: {e}"))?;
+        }
+        if let Some(output) = self.output.as_ref() {
+            validate_json_schema_definition(output).map_err(|e| format!("output schema: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+fn is_supported_schema_keyword(key: &str) -> bool {
+    matches!(
+        key,
+        "type"
+            | "enum"
+            | "minLength"
+            | "maxLength"
+            | "minimum"
+            | "maximum"
+            | "items"
+            | "required"
+            | "properties"
+            | "additionalProperties"
+            | "$schema"
+            | "$id"
+            | "title"
+            | "description"
+            | "default"
+            | "examples"
+            | "$comment"
+    )
+}
+
+fn is_supported_type_name(ty: &str) -> bool {
+    matches!(
+        ty,
+        "null" | "boolean" | "integer" | "number" | "string" | "array" | "object"
+    )
+}
+
+/// Pre-validate a JSON Schema definition so unsupported keywords or malformed sub-schemas
+/// fail fast at mount/configuration time instead of waiting until the first call.
+pub fn validate_json_schema_definition(schema: &Value) -> std::result::Result<(), String> {
+    validate_definition_at(schema, "$", 0)
+}
+
+fn validate_definition_at(
+    schema: &Value,
+    path: &str,
+    depth: usize,
+) -> std::result::Result<(), String> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return Err(format!(
+            "{path}: JSON schema recursion depth exceeded {MAX_SCHEMA_DEPTH}"
+        ));
+    }
+    let Some(obj) = schema.as_object() else {
+        return match schema {
+            Value::Bool(_) => Ok(()),
+            _ => Err(format!("{path}: schema must be an object or boolean")),
+        };
+    };
+
+    for key in obj.keys() {
+        if !is_supported_schema_keyword(key) {
+            return Err(format!(
+                "{path}: unsupported JSON schema keyword `{key}` (rejected fail-closed)"
+            ));
+        }
+    }
+
+    if let Some(expected_type) = obj.get("type") {
+        match expected_type {
+            Value::String(s) => {
+                if !is_supported_type_name(s) {
+                    return Err(format!("{path}.type: unsupported type `{s}`"));
+                }
+            }
+            Value::Array(list) => {
+                if list.is_empty() {
+                    return Err(format!("{path}.type: type array must not be empty"));
+                }
+                for item in list {
+                    let Some(s) = item.as_str() else {
+                        return Err(format!("{path}.type: array entries must be strings"));
+                    };
+                    if !is_supported_type_name(s) {
+                        return Err(format!("{path}.type: unsupported type `{s}`"));
+                    }
+                }
+            }
+            _ => return Err(format!("{path}.type: must be a string or array")),
+        }
+    }
+
+    if let Some(allowed) = obj.get("enum") {
+        if !allowed.is_array() {
+            return Err(format!("{path}.enum: must be an array"));
+        }
+    }
+
+    for kw in ["minLength", "maxLength"] {
+        if let Some(v) = obj.get(kw) {
+            if v.as_u64().is_none() {
+                return Err(format!("{path}.{kw}: must be a non-negative integer"));
+            }
+        }
+    }
+
+    for kw in ["minimum", "maximum"] {
+        if let Some(v) = obj.get(kw) {
+            if v.as_f64().is_none() {
+                return Err(format!("{path}.{kw}: must be a finite number"));
+            }
+        }
+    }
+
+    if let Some(req) = obj.get("required") {
+        let Some(arr) = req.as_array() else {
+            return Err(format!("{path}.required: must be an array of strings"));
+        };
+        if arr.iter().any(|v| !v.is_string()) {
+            return Err(format!("{path}.required: all entries must be strings"));
+        }
+    }
+
+    if let Some(items_schema) = obj.get("items") {
+        if items_schema.is_array() {
+            return Err(format!(
+                "{path}.items: tuple-array items schema is not supported"
+            ));
+        }
+        validate_definition_at(items_schema, &format!("{path}.items"), depth + 1)?;
+    }
+
+    if let Some(props) = obj.get("properties") {
+        let Some(prop_map) = props.as_object() else {
+            return Err(format!("{path}.properties: must be an object"));
+        };
+        for (prop_name, prop_schema) in prop_map {
+            validate_definition_at(
+                prop_schema,
+                &format!("{path}.properties.{prop_name}"),
+                depth + 1,
+            )?;
+        }
+    }
+
+    if let Some(addl) = obj.get("additionalProperties") {
+        validate_definition_at(addl, &format!("{path}.additionalProperties"), depth + 1)?;
+    }
+
+    Ok(())
 }
 
 /// Validate `instance` against a lightweight JSON Schema subset (`type`, `required`, `properties`,
@@ -60,27 +216,7 @@ fn validate_at(
     };
 
     for key in obj.keys() {
-        let supported = matches!(
-            key.as_str(),
-            "type"
-                | "enum"
-                | "minLength"
-                | "maxLength"
-                | "minimum"
-                | "maximum"
-                | "items"
-                | "required"
-                | "properties"
-                | "additionalProperties"
-                | "$schema"
-                | "$id"
-                | "title"
-                | "description"
-                | "default"
-                | "examples"
-                | "$comment"
-        );
-        if !supported {
+        if !is_supported_schema_keyword(key) {
             return Err(format!(
                 "{path}: unsupported JSON schema keyword `{key}` (rejected fail-closed)"
             ));
@@ -214,7 +350,7 @@ fn check_type(expected: &Value, instance: &Value, path: &str) -> std::result::Re
 
 #[cfg(test)]
 mod tests {
-    use super::validate_json_schema;
+    use super::{validate_json_schema, validate_json_schema_definition, MethodIoSchema};
     use serde_json::json;
 
     #[test]
@@ -254,6 +390,37 @@ mod tests {
             assert!(
                 err.contains("unsupported") || err.contains("not supported"),
                 "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn definition_prevalidation_rejects_nested_unsupported_keywords_and_malformed_fields() {
+        let valid = MethodIoSchema::both(
+            json!({
+                "type": "object",
+                "required": ["name"],
+                "additionalProperties": false,
+                "properties": {
+                    "name": { "type": "string", "minLength": 1 },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+            json!({ "type": ["string", "null"] }),
+        );
+        assert!(valid.validate_definition().is_ok());
+
+        for bad in [
+            json!({ "type": "object", "properties": { "a": { "type": "string", "pattern": "^x$" } } }),
+            json!({ "type": "array", "items": [{ "type": "string" }] }),
+            json!({ "type": "object", "additionalProperties": { "oneOf": [{ "type": "string" }] } }),
+            json!({ "type": "unknown_type" }),
+            json!({ "required": [123] }),
+            json!({ "minLength": -1 }),
+        ] {
+            assert!(
+                validate_json_schema_definition(&bad).is_err(),
+                "expected invalid schema definition to be rejected: {bad}"
             );
         }
     }

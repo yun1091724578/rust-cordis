@@ -13,6 +13,7 @@ use std::io::{self, BufRead, Read};
 use std::path::Path;
 
 pub const DEFAULT_WIRE_PROTOCOL_VERSION: &str = "cordis-process/1";
+pub const CAPABILITY_STREAM: &str = "stream";
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_ALLOWED_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
@@ -169,6 +170,31 @@ pub enum HostToWorker {
         correlation_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller: Option<WireCallerIdentity>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_call_id: Option<u64>,
+    },
+    ReqStream {
+        id: u64,
+        method: String,
+        args: Value,
+        #[serde(default)]
+        initial_credits: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        correlation_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller: Option<WireCallerIdentity>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_call_id: Option<u64>,
+    },
+    StreamCredit {
+        id: u64,
+        credits: u32,
     },
     Cancel {
         id: u64,
@@ -190,6 +216,12 @@ pub struct WorkerHello {
     pub pid: u32,
     #[serde(default)]
     pub capabilities: Vec<String>,
+}
+
+impl WorkerHello {
+    pub fn supports_stream(&self) -> bool {
+        self.capabilities.iter().any(|c| c == CAPABILITY_STREAM)
+    }
 }
 
 fn deserialize_some_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
@@ -218,6 +250,15 @@ pub enum WorkerToHost {
             deserialize_with = "deserialize_some_value"
         )]
         ok: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        err: Option<WireErrorPayload>,
+    },
+    StreamChunk {
+        id: u64,
+        chunk: Value,
+    },
+    StreamEnd {
+        id: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         err: Option<WireErrorPayload>,
     },

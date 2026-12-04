@@ -17,13 +17,24 @@ use std::io::{BufReader, Read, Write};
 use std::process::{ChildStderr, ChildStdin, ChildStdout};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 const STDERR_RING_MAX_BYTES: usize = 8 * 1024;
 const WRITER_DATA_QUEUE_CAP: usize = 256;
-const WRITER_CONTROL_QUEUE_CAP: usize = 128;
+const WRITER_CONTROL_QUEUE_CAP: usize = 512;
 
 pub(crate) type PendingReply = std::result::Result<Value, WireErrorPayload>;
+
+#[derive(Debug)]
+pub(crate) enum StreamEvent {
+    Chunk(Value),
+    End(Option<WireErrorPayload>),
+}
+
+struct StreamSlot {
+    tx: mpsc::UnboundedSender<StreamEvent>,
+    remaining_credits: u32,
+}
 
 /// Multiplexed request correlation table shared between host callers and transport I/O threads.
 pub(crate) struct PendingTable {
@@ -36,6 +47,7 @@ struct PendingInner {
     closed_error: Option<WireErrorPayload>,
     hello: Option<oneshot::Sender<std::result::Result<WorkerHello, WireErrorPayload>>>,
     requests: HashMap<u64, oneshot::Sender<PendingReply>>,
+    streams: HashMap<u64, StreamSlot>,
     pongs: HashMap<u64, oneshot::Sender<()>>,
 }
 
@@ -50,6 +62,7 @@ impl PendingTable {
                 closed_error: None,
                 hello: Some(hello_tx),
                 requests: HashMap::new(),
+                streams: HashMap::new(),
                 pongs: HashMap::new(),
             }),
         }
@@ -79,6 +92,73 @@ impl PendingTable {
     pub(crate) fn remove_request(&self, id: u64) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.requests.remove(&id);
+    }
+
+    pub(crate) fn register_stream(
+        &self,
+        id: u64,
+        initial_credits: u32,
+    ) -> std::result::Result<mpsc::UnboundedReceiver<StreamEvent>, WireErrorPayload> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = guard.closed_error.clone() {
+            return Err(err);
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        guard.streams.insert(
+            id,
+            StreamSlot {
+                tx,
+                remaining_credits: initial_credits,
+            },
+        );
+        Ok(rx)
+    }
+
+    pub(crate) fn remove_stream(&self, id: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.streams.remove(&id);
+    }
+
+    pub(crate) fn grant_stream_credit(&self, id: u64, delta: u32) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = guard.streams.get_mut(&id) {
+            slot.remaining_credits = slot.remaining_credits.saturating_add(delta);
+        }
+    }
+
+    pub(crate) fn push_stream_chunk(
+        &self,
+        id: u64,
+        chunk: Value,
+        error_codes: &WireErrorCodes,
+    ) -> std::result::Result<(), WireErrorPayload> {
+        let tx = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(slot) = guard.streams.get_mut(&id) else {
+                // Late frame for an already-cancelled or settled stream is silently ignored.
+                return Ok(());
+            };
+            if slot.remaining_credits == 0 {
+                return Err(WireErrorPayload::protocol_unknown(
+                    error_codes,
+                    format!("worker exceeded stream credit window for id={id}"),
+                ));
+            }
+            slot.remaining_credits -= 1;
+            slot.tx.clone()
+        };
+        let _ = tx.send(StreamEvent::Chunk(chunk));
+        Ok(())
+    }
+
+    pub(crate) fn finish_stream(&self, id: u64, err: Option<WireErrorPayload>) {
+        let slot = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.streams.remove(&id)
+        };
+        if let Some(slot) = slot {
+            let _ = slot.tx.send(StreamEvent::End(err));
+        }
     }
 
     pub(crate) fn register_ping(
@@ -135,7 +215,7 @@ impl PendingTable {
 
     /// Atomically mark this transport closed and settle every waiting handshake, request, and ping.
     pub(crate) fn fail_all(&self, err: WireErrorPayload) {
-        let (hello, requests, pongs) = {
+        let (hello, requests, streams, pongs) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.closed_error.is_some() {
                 return;
@@ -144,6 +224,7 @@ impl PendingTable {
             (
                 guard.hello.take(),
                 std::mem::take(&mut guard.requests),
+                std::mem::take(&mut guard.streams),
                 std::mem::take(&mut guard.pongs),
             )
         };
@@ -152,6 +233,9 @@ impl PendingTable {
         }
         for (_, tx) in requests {
             let _ = tx.send(Err(err.clone()));
+        }
+        for (_, slot) in streams {
+            let _ = slot.tx.send(StreamEvent::End(Some(err.clone())));
         }
         drop(pongs);
     }
@@ -272,14 +356,17 @@ impl FrameWriter {
 
         let is_control = matches!(
             frame,
-            HostToWorker::Ping { .. } | HostToWorker::Cancel { .. } | HostToWorker::Shutdown { .. }
+            HostToWorker::Ping { .. }
+                | HostToWorker::Cancel { .. }
+                | HostToWorker::Shutdown { .. }
+                | HostToWorker::StreamCredit { .. }
         );
         let cancel_target_id = match frame {
             HostToWorker::Cancel { id, .. } => Some(*id),
             _ => None,
         };
         let req_id = match frame {
-            HostToWorker::Req { id, .. } => Some(*id),
+            HostToWorker::Req { id, .. } | HostToWorker::ReqStream { id, .. } => Some(*id),
             _ => None,
         };
 
@@ -583,6 +670,28 @@ pub(crate) fn start_pipe_io(
                                 }
                             }
                         }
+                        WorkerToHost::StreamChunk { id, chunk } => {
+                            if !saw_hello {
+                                break WireErrorPayload::protocol_not_executed(
+                                    &error_codes,
+                                    "worker emitted stream_chunk before hello handshake",
+                                );
+                            }
+                            if let Err(proto_err) =
+                                pending.push_stream_chunk(id, chunk, &error_codes)
+                            {
+                                break proto_err;
+                            }
+                        }
+                        WorkerToHost::StreamEnd { id, err } => {
+                            if !saw_hello {
+                                break WireErrorPayload::protocol_not_executed(
+                                    &error_codes,
+                                    "worker emitted stream_end before hello handshake",
+                                );
+                            }
+                            pending.finish_stream(id, err);
+                        }
                         WorkerToHost::Pong { seq } => {
                             pending.complete_pong(seq);
                         }
@@ -618,6 +727,8 @@ mod tests {
                 deadline_ms: None,
                 correlation_id: None,
                 caller: None,
+                call_id: None,
+                parent_call_id: None,
             })
             .unwrap();
         writer

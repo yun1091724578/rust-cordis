@@ -767,6 +767,7 @@ struct ScopedTaskFuture {
     future: Option<BoxFuture<()>>,
     owner: Weak<Fiber>,
     correlation_id: Option<Arc<str>>,
+    parent_call_id: u64,
     /// 必须保持为最后一个字段。
     _done: NativeTaskDone,
 }
@@ -784,6 +785,8 @@ impl std::future::Future for ScopedTaskFuture {
             .correlation_id
             .as_ref()
             .map(|cid| crate::trace::enter_correlation(Some(cid.clone())));
+        let _span_guard =
+            (this.parent_call_id != 0).then(|| crate::trace::enter_call_span(this.parent_call_id));
         match fut.as_mut().poll(cx) {
             Poll::Ready(()) => {
                 // 在 `_done` 析构前先显式释放内层 future 及其捕获资源。
@@ -2415,12 +2418,15 @@ impl Fiber {
             return Err(SpawnScopedError::InactiveFiber);
         }
         let cancel = CancelToken::new();
+        let parent_call_id = crate::trace::current_call_id();
         // 先在未持 `native_tasks` 锁的情况下构造 future：允许同步阶段重入登记，
         // 且若闭包 panic 不会留下空槽位，`_registration` Drop 也会唤醒卸载等待者。
         let future = {
             let _guard = correlation_id
                 .as_ref()
                 .map(|cid| crate::trace::enter_correlation(Some(cid.clone())));
+            let _span_guard =
+                (parent_call_id != 0).then(|| crate::trace::enter_call_span(parent_call_id));
             task(cancel.clone())
         };
         let future: BoxFuture<()> = Box::pin(future);
@@ -2445,6 +2451,7 @@ impl Fiber {
             future: Some(future),
             owner: Arc::downgrade(self),
             correlation_id,
+            parent_call_id,
             _done: done,
         });
         Ok(cancel)
@@ -2493,6 +2500,7 @@ impl Fiber {
             future: Some(future),
             owner: Arc::downgrade(self),
             correlation_id: None,
+            parent_call_id: crate::trace::current_call_id(),
             _done: done,
         });
         Ok(())

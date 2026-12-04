@@ -20,6 +20,7 @@ cordis = { package = "rust-cordis-sdk", path = "{{SDK}}" }
 cordis-abi = { package = "rust-cordis-abi", version = "{{VERSION}}" }
 cordis-core = { package = "rust-cordis-core", version = "{{VERSION}}" }
 cordis-host = { package = "rust-cordis-host", path = "{{HOST}}" }
+cordis-process = { package = "rust-cordis-process", path = "{{PROCESS}}" }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 

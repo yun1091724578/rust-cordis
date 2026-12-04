@@ -1,11 +1,11 @@
 //! Generic `ExternService` and `Plugin` wrappers for out-of-process T3 workers.
 
 use crate::schema::{validate_json_schema, MethodIoSchema};
-use crate::supervisor::{WorkerSpec, WorkerSupervisor};
+use crate::supervisor::{WorkerCallMeta, WorkerSpec, WorkerSupervisor};
 use crate::wire::{WireCallerIdentity, WireErrorPayload};
 use cordis_core::{
     BoxFuture, CallContext, Config, Ctx, Dyn, Error, ErrorPayload, ExternService, Inject, Plugin,
-    Result,
+    Result, StreamSink, STREAM_WINDOW,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -22,6 +22,7 @@ pub struct ProcessServiceConfig {
     pub trace_native_calls: bool,
     pub eager_start: bool,
     pub default_deadline_ms: Option<u64>,
+    pub stream_window: usize,
     pub io_schemas: BTreeMap<String, MethodIoSchema>,
 }
 
@@ -36,6 +37,7 @@ impl ProcessServiceConfig {
             trace_native_calls: true,
             eager_start: false,
             default_deadline_ms: None,
+            stream_window: STREAM_WINDOW,
             io_schemas: BTreeMap::new(),
         }
     }
@@ -69,6 +71,11 @@ impl ProcessServiceConfig {
         self
     }
 
+    pub fn with_stream_window(mut self, window: usize) -> Self {
+        self.stream_window = window.max(1);
+        self
+    }
+
     pub fn with_method_schema(mut self, method: impl Into<String>, schema: MethodIoSchema) -> Self {
         self.io_schemas.insert(method.into(), schema);
         self
@@ -86,6 +93,7 @@ pub struct ProcessService {
     methods: Vec<String>,
     trace_native_calls: bool,
     default_deadline_ms: Option<u64>,
+    stream_window: usize,
     io_schemas: BTreeMap<String, MethodIoSchema>,
     supervisor: Arc<WorkerSupervisor>,
 }
@@ -102,8 +110,48 @@ impl ProcessService {
             methods: cfg.methods.clone(),
             trace_native_calls: cfg.trace_native_calls,
             default_deadline_ms: cfg.default_deadline_ms,
+            stream_window: cfg.stream_window.max(1),
             io_schemas: cfg.io_schemas.clone(),
             supervisor,
+        }
+    }
+
+    fn preflight_call(&self, method: &str, args: &Config) -> Result<Option<Value>> {
+        if !self.has_method(method) {
+            return Err(Box::new(
+                ErrorPayload::new(format!(
+                    "service `{}` has no method `{method}`",
+                    self.service
+                ))
+                .with_code("process.unknown_method")
+                .with_category("protocol")
+                .with_certainty("not_executed")
+                .with_retry("never"),
+            ) as Error);
+        }
+        if let Some(input_schema) = self.io_schemas.get(method).and_then(|s| s.input.as_ref()) {
+            if let Err(detail) = validate_json_schema(input_schema, args) {
+                return Err(Box::new(
+                    ErrorPayload::new(format!(
+                        "input schema validation failed for `{method}`: {detail}"
+                    ))
+                    .with_code("process.schema_violation")
+                    .with_category("protocol")
+                    .with_certainty("not_executed")
+                    .with_retry("never"),
+                ) as Error);
+            }
+        }
+        Ok(self.io_schemas.get(method).and_then(|s| s.output.clone()))
+    }
+
+    fn build_call_meta(&self, call_ctx: &CallContext) -> WorkerCallMeta {
+        WorkerCallMeta {
+            deadline_ms: self.default_deadline_ms,
+            correlation_id: call_ctx.correlation_id().map(str::to_string),
+            caller: Some(WireCallerIdentity::from(call_ctx.caller())),
+            call_id: (call_ctx.call_id() != 0).then_some(call_ctx.call_id()),
+            parent_call_id: (call_ctx.parent_call_id() != 0).then_some(call_ctx.parent_call_id()),
         }
     }
 
@@ -143,60 +191,33 @@ impl ExternService for ProcessService {
         self.trace_native_calls
     }
 
+    fn is_async_stream(&self) -> bool {
+        true
+    }
+
+    fn stream_window(&self) -> usize {
+        self.stream_window
+    }
+
     fn call(
         &self,
         call_ctx: CallContext,
         method: String,
         args: Config,
     ) -> BoxFuture<Result<Config>> {
-        if !self.has_method(&method) {
-            let service = self.service.clone();
-            return Box::pin(async move {
-                Err(Box::new(
-                    ErrorPayload::new(format!("service `{service}` has no method `{method}`"))
-                        .with_code("process.unknown_method")
-                        .with_category("protocol")
-                        .with_certainty("not_executed")
-                        .with_retry("never"),
-                ) as Error)
-            });
-        }
-
-        if let Some(input_schema) = self.io_schemas.get(&method).and_then(|s| s.input.as_ref()) {
-            if let Err(detail) = validate_json_schema(input_schema, &args) {
-                return Box::pin(async move {
-                    Err(Box::new(
-                        ErrorPayload::new(format!(
-                            "input schema validation failed for `{method}`: {detail}"
-                        ))
-                        .with_code("process.schema_violation")
-                        .with_category("protocol")
-                        .with_certainty("not_executed")
-                        .with_retry("never"),
-                    ) as Error)
-                });
-            }
-        }
+        let output_schema = match self.preflight_call(&method, &args) {
+            Ok(schema) => schema,
+            Err(err) => return Box::pin(async move { Err(err) }),
+        };
 
         let supervisor = Arc::clone(&self.supervisor);
-        let output_schema = self.io_schemas.get(&method).and_then(|s| s.output.clone());
-        let deadline_ms = self.default_deadline_ms;
-        let correlation_id = call_ctx.correlation_id().map(str::to_string);
-        let caller = Some(WireCallerIdentity::from(call_ctx.caller()));
+        let meta = self.build_call_meta(&call_ctx);
 
         Box::pin(async move {
             let cancel = call_ctx.cancel().clone();
             let caller_cancel = call_ctx.caller_cancel().clone();
             let (outcome, worker_sha) = supervisor
-                .call_with_attribution(
-                    &method,
-                    args,
-                    deadline_ms,
-                    correlation_id,
-                    caller,
-                    &cancel,
-                    &caller_cancel,
-                )
+                .call_with_meta(&method, args, meta, &cancel, &caller_cancel)
                 .await;
             if let Some(sha) = worker_sha {
                 call_ctx.record_variant_sha256(sha);
@@ -217,6 +238,44 @@ impl ExternService for ProcessService {
                 }
             }
             Ok(reply)
+        })
+    }
+
+    fn call_stream(
+        &self,
+        call_ctx: CallContext,
+        method: String,
+        args: Config,
+        sink: StreamSink,
+    ) -> BoxFuture<Result<()>> {
+        let output_schema = match self.preflight_call(&method, &args) {
+            Ok(schema) => schema,
+            Err(err) => return Box::pin(async move { Err(err) }),
+        };
+
+        let supervisor = Arc::clone(&self.supervisor);
+        let meta = self.build_call_meta(&call_ctx);
+        let window = self.stream_window;
+
+        Box::pin(async move {
+            let cancel = call_ctx.cancel().clone();
+            let caller_cancel = call_ctx.caller_cancel().clone();
+            let (outcome, worker_sha) = supervisor
+                .call_stream(
+                    &method,
+                    args,
+                    meta,
+                    sink,
+                    output_schema.as_ref(),
+                    window,
+                    &cancel,
+                    &caller_cancel,
+                )
+                .await;
+            if let Some(sha) = worker_sha {
+                call_ctx.record_variant_sha256(sha);
+            }
+            outcome.map_err(|e| e.to_cordis_error())
         })
     }
 }
@@ -300,6 +359,19 @@ impl Plugin for ProcessPlugin {
     fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<Result<()>> {
         let cfg = self.cfg.clone();
         Box::pin(async move {
+            for (method, schema) in &cfg.io_schemas {
+                if let Err(detail) = schema.validate_definition() {
+                    return Err(Box::new(
+                        ErrorPayload::new(format!(
+                            "invalid IO schema for method `{method}`: {detail}"
+                        ))
+                        .with_code("process.invalid_schema")
+                        .with_category("protocol")
+                        .with_certainty("not_executed")
+                        .with_retry("never"),
+                    ) as Error);
+                }
+            }
             let effective_cfg = if config.is_null() {
                 cfg.initial_config.clone()
             } else {

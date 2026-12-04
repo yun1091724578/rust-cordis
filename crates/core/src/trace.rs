@@ -103,6 +103,54 @@ thread_local! {
     static CALLER_UID: Cell<u64> = const { Cell::new(0) };
     /// 当前 poll / 回调执行窗口的关联标识（ADR 0009 §2.2：支持多会话并发归因）。
     static CORRELATION_ID: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
+    /// 当前执行窗口的活跃调用 Span ID（ADR 0014 平面一：载体无关调用树；0 表示无活跃 Span）。
+    static CURRENT_SPAN_ID: Cell<u64> = const { Cell::new(0) };
+}
+
+/// 当前执行窗口的活跃调用 Span ID；不在任何调用 Span 内时为 0。
+pub fn current_call_id() -> u64 {
+    CURRENT_SPAN_ID.with(Cell::get)
+}
+
+/// 调用 Span 作用域的 RAII 守卫：析构时恢复上一个 Span ID（含 unwind 路径）。
+pub struct CallSpanGuard {
+    previous: u64,
+}
+
+impl Drop for CallSpanGuard {
+    fn drop(&mut self) {
+        CURRENT_SPAN_ID.with(|cell| cell.set(self.previous));
+    }
+}
+
+/// 在当前线程的同步执行窗口内设置活跃调用 Span ID，离开作用域自动恢复。
+pub fn enter_call_span(call_id: u64) -> CallSpanGuard {
+    let previous = CURRENT_SPAN_ID.with(|cell| cell.replace(call_id));
+    CallSpanGuard { previous }
+}
+
+/// 把调用 Span ID 绑定到任意异步 Future：每次 `poll` 前进入、返回或 panic 后恢复。
+pub struct ScopedCallSpan<F> {
+    call_id: u64,
+    inner: F,
+}
+
+impl<F: Future + Unpin> Future for ScopedCallSpan<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let _guard = (this.call_id != 0).then(|| enter_call_span(this.call_id));
+        Pin::new(&mut this.inner).poll(cx)
+    }
+}
+
+/// 在给定调用 Span ID 作用域内驱动一个异步 Future。
+pub fn scope_call_span<F: Future>(call_id: u64, future: F) -> ScopedCallSpan<Pin<Box<F>>> {
+    ScopedCallSpan {
+        call_id,
+        inner: Box::pin(future),
+    }
 }
 
 /// 当前调用方的 fiber uid；不在任何调用作用域内时为 0。
@@ -176,6 +224,7 @@ pub fn scope_correlation<F: Future>(
 pub struct ScopedCaller<F> {
     uid: u64,
     correlation_id: Option<Arc<str>>,
+    call_span_id: u64,
     inner: F,
 }
 
@@ -184,8 +233,14 @@ impl<F> ScopedCaller<F> {
         Self {
             uid,
             correlation_id,
+            call_span_id: 0,
             inner,
         }
+    }
+
+    pub(crate) fn with_call_span(mut self, call_id: u64) -> Self {
+        self.call_span_id = call_id;
+        self
     }
 }
 
@@ -213,11 +268,13 @@ impl<F: Future + Unpin> Future for ScopedCaller<F> {
             .correlation_id
             .as_ref()
             .map(|id| enter_correlation(Some(id.clone())));
+        let _span = (this.call_span_id != 0).then(|| enter_call_span(this.call_span_id));
         Pin::new(&mut this.inner).poll(cx)
     }
 }
 
 /// 给一个内核 iface 调用套上 caller 与 correlation 作用域。
+#[allow(dead_code)]
 pub(crate) fn scope_caller<T: 'static>(
     future: BoxFuture<Result<T>>,
     caller_uid: u64,
@@ -226,9 +283,20 @@ pub(crate) fn scope_caller<T: 'static>(
     Box::pin(ScopedCaller::new(caller_uid, correlation_id, future))
 }
 
+/// 给一个内核 iface 调用套上 caller、correlation 与调用 Span 作用域。
+pub(crate) fn scope_caller_with_span<T: 'static>(
+    future: BoxFuture<Result<T>>,
+    caller_uid: u64,
+    correlation_id: Option<Arc<str>>,
+    call_span_id: u64,
+) -> BoxFuture<Result<T>> {
+    Box::pin(ScopedCaller::new(caller_uid, correlation_id, future).with_call_span(call_span_id))
+}
+
 /// 解析/校验失败时的记录（没有派发记录，`call_id = 0`）。
 pub(crate) fn failed(
     name: String,
+    parent_call_id: u64,
     caller_uid: u64,
     correlation_id: Option<Arc<str>>,
     service: &str,
@@ -239,7 +307,7 @@ pub(crate) fn failed(
         ts_ms: now_ms(),
         name: name.into_boxed_str(),
         call_id: 0,
-        parent_call_id: 0,
+        parent_call_id,
         caller_uid,
         callee_uid: 0,
         callee_plugin: service.to_string().into_boxed_str(),

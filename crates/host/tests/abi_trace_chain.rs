@@ -251,3 +251,254 @@ async fn sync_chain_records_parent_links() {
     mid.dispose().await;
     leaf.dispose().await;
 }
+
+struct T1BridgeService {
+    ctx: Ctx,
+}
+
+impl cordis_core::ExternService for T1BridgeService {
+    fn service(&self) -> &str {
+        "t1_bridge"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn methods(&self) -> Vec<String> {
+        vec!["call_t2".to_string()]
+    }
+
+    fn trace_native_calls(&self) -> bool {
+        true
+    }
+
+    fn call(
+        &self,
+        _ctx: cordis_core::CallContext,
+        _method: String,
+        args: Config,
+    ) -> cordis_core::BoxFuture<cordis_core::Result<Config>> {
+        let ctx = self.ctx.clone();
+        Box::pin(async move { ctx.call_iface("leaf@1", 1, "run", args).await })
+    }
+}
+
+unsafe extern "C" fn t2_cross_leaf_call(
+    handle: u64,
+    op: u32,
+    _a: Blob,
+    _b: Blob,
+    out: *mut Out,
+) -> i32 {
+    match op {
+        OP_APPLY => {
+            let Some(provide) = host_api().ctx_provide_iface else {
+                return STATUS_UNSUPPORTED;
+            };
+            let mut buffer = [0u8; 256];
+            let mut slot = scratch_out(&mut buffer);
+            let status = provide(
+                handle,
+                Blob::new(b"leaf@1"),
+                1,
+                Blob::new(br#"["run"]"#),
+                2,
+                &mut slot,
+            );
+            if status != STATUS_OK {
+                return status;
+            }
+            (*out).write(b"")
+        }
+        OP_CALLBACK => (*out).write(br#"{"ret":{"from":"leaf"}}"#),
+        OP_DISPOSE => (*out).write(b""),
+        _ => STATUS_UNSUPPORTED,
+    }
+}
+
+#[tokio::test]
+async fn t1_to_t2_inherits_span_tree_across_carriers() {
+    let app = App::new();
+    let records = Arc::new(Mutex::new(Vec::new()));
+    assert!(app.set_trace_sink(Arc::new(Collector(records.clone()))));
+
+    let leaf = app.root.plugin(
+        abi_plugin("trace-leaf-cross", Inject::default(), t2_cross_leaf_call),
+        Config::Null,
+    );
+    leaf.settle().await;
+    assert_eq!(leaf.state(), FiberState::Active);
+
+    let bridge = app.root.plugin(
+        cordis_core::plugin_fn("t1-bridge", Inject::of(&["leaf@1"]), |ctx, _| {
+            Box::pin(async move {
+                let svc = Arc::new(T1BridgeService { ctx: ctx.clone() });
+                ctx.provide(
+                    "t1_bridge",
+                    cordis_core::Dyn::shared(Arc::clone(&svc)).with_adapter(svc),
+                )?;
+                Ok(())
+            })
+        }),
+        Config::Null,
+    );
+    bridge.settle().await;
+    assert_eq!(bridge.state(), FiberState::Active);
+
+    let out = app
+        .root
+        .call_iface("t1_bridge", 1, "call_t2", json!([]))
+        .await
+        .unwrap();
+    assert_eq!(out["from"], "leaf");
+
+    {
+        let recs = records.lock().unwrap();
+        let t1_rec = recs
+            .iter()
+            .find(|r| &*r.name == "t1_bridge.call_t2")
+            .expect("T1 bridge record");
+        let t2_rec = recs
+            .iter()
+            .find(|r| &*r.name == "leaf@1.run")
+            .expect("T2 leaf record");
+        assert_ne!(t1_rec.call_id, 0);
+        assert_eq!(t1_rec.parent_call_id, 0);
+        assert_eq!(
+            t2_rec.parent_call_id, t1_rec.call_id,
+            "T2 leaf must inherit T1 bridge call_id as parent_call_id"
+        );
+    }
+
+    app.close().await;
+}
+
+unsafe extern "C" fn t2_stream_policy_leaf_call(
+    handle: u64,
+    op: u32,
+    _a: Blob,
+    _b: Blob,
+    out: *mut Out,
+) -> i32 {
+    match op {
+        OP_APPLY => {
+            let Some(provide) = host_api().ctx_provide_iface else {
+                return STATUS_UNSUPPORTED;
+            };
+            let mut buffer = [0u8; 256];
+            let mut slot = scratch_out(&mut buffer);
+            let status = provide(
+                handle,
+                Blob::new(b"leaf@1"),
+                1,
+                Blob::new(br#"["run","deny_me"]"#),
+                2,
+                &mut slot,
+            );
+            if status != STATUS_OK {
+                return status;
+            }
+            (*out).write(b"")
+        }
+        OP_CALLBACK => (*out).write(br#"{"ret":{"from":"leaf"}}"#),
+        OP_DISPOSE => (*out).write(b""),
+        _ => STATUS_UNSUPPORTED,
+    }
+}
+
+#[tokio::test]
+async fn t2_stream_with_interceptor_has_exact_single_trace_for_allow_and_async_deny() {
+    struct ConditionalAsyncInterceptor;
+    impl cordis_core::CallInterceptor for ConditionalAsyncInterceptor {
+        fn name(&self) -> &str {
+            "t2_stream_policy"
+        }
+
+        fn before_call(
+            &self,
+            call: cordis_core::CallInvocation,
+            _args: Config,
+            _cancel: cordis_core::CancelToken,
+        ) -> cordis_core::BoxFuture<
+            std::result::Result<cordis_core::InterceptDecision, cordis_core::ErrorPayload>,
+        > {
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                if call.method.as_ref() == "deny_me" {
+                    return Ok(cordis_core::InterceptDecision::Deny(
+                        cordis_core::ErrorPayload::new("denied asynchronously")
+                            .with_code("policy.denied")
+                            .with_category("business")
+                            .with_certainty("not_executed"),
+                    ));
+                }
+                Ok(cordis_core::InterceptDecision::Allow)
+            })
+        }
+    }
+
+    let app = App::new();
+    let records = Arc::new(Mutex::new(Vec::new()));
+    assert!(app.set_trace_sink(Arc::new(Collector(records.clone()))));
+    app.add_call_interceptor(Arc::new(ConditionalAsyncInterceptor));
+
+    let leaf = app.root.plugin(
+        abi_plugin(
+            "trace-leaf-stream-policy",
+            Inject::default(),
+            t2_stream_policy_leaf_call,
+        ),
+        Config::Null,
+    );
+    leaf.settle().await;
+    assert_eq!(leaf.state(), FiberState::Active);
+
+    // 1. Allowed T2 call must emit exactly ONE TraceRecord (no duplicate between core and host).
+    let item = app
+        .root
+        .call_iface("leaf@1", 1, "run", json!([]))
+        .await
+        .expect("allowed T2 call succeeds");
+    assert_eq!(item["from"], "leaf");
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    {
+        let recs = records.lock().unwrap();
+        let matching: Vec<_> = recs.iter().filter(|r| &*r.name == "leaf@1.run").collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "allowed T2 call with interceptor must emit exactly 1 TraceRecord: {recs:?}"
+        );
+    }
+
+    // 2. Asynchronously denied T2 stream must emit exactly ONE TraceRecord with `policy.denied`.
+    let mut denied_stream = app
+        .root
+        .call_iface_stream("leaf@1", 1, "deny_me", json!([]))
+        .expect("async deny returns stream");
+    let err = denied_stream.next().await.unwrap_err();
+    let payload = err
+        .downcast_ref::<cordis_core::ErrorPayload>()
+        .expect("ErrorPayload");
+    assert_eq!(payload.code, "policy.denied");
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    {
+        let recs = records.lock().unwrap();
+        let matching: Vec<_> = recs
+            .iter()
+            .filter(|r| &*r.name == "leaf@1.deny_me")
+            .collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "async denied T2 stream must emit exactly 1 TraceRecord: {recs:?}"
+        );
+        assert_eq!(
+            matching[0].outcome,
+            cordis_core::Outcome::Err("policy.denied".into())
+        );
+    }
+
+    app.close().await;
+}

@@ -542,6 +542,11 @@ pub struct Store {
     /// 未安装时仅需一次 `has_call_auth` 原子读（零锁开销）。
     has_call_auth: AtomicBool,
     call_auth_hook: Mutex<Option<CallAuthHook>>,
+    /// 宿主管理的 Fail-Closed 调用拦截器链（ADR 0014 平面二）；未安装时一次原子读跳过。
+    has_call_interceptors: AtomicBool,
+    call_interceptors: Mutex<Vec<Arc<dyn crate::CallInterceptor>>>,
+    /// 内核原生调用 Span ID 分配器（最高位固定为 1，与 T2 `dispatch_id` 空间隔离）。
+    next_native_call_id: AtomicU64,
     /// 生命周期三段等待预算（apply / drain / dispose；缺省全 `None`）。
     lifecycle_policy: Mutex<crate::fiber::LifecyclePolicy>,
     /// 活动中的关闭报告收集器（弱引用，报告返回后自动过期清理）。
@@ -588,6 +593,9 @@ impl Store {
             trace_sink: OnceLock::new(),
             has_call_auth: AtomicBool::new(false),
             call_auth_hook: Mutex::new(None),
+            has_call_interceptors: AtomicBool::new(false),
+            call_interceptors: Mutex::new(Vec::new()),
+            next_native_call_id: AtomicU64::new(1),
             lifecycle_policy: Mutex::new(crate::fiber::LifecyclePolicy::default()),
             cleanup_collectors: Mutex::new(Vec::new()),
             cleanup_error_sn: AtomicU64::new(1),
@@ -681,6 +689,27 @@ impl Store {
     /// 本 `Store` 当前是否安装了方法调用授权钩子（热路径单次原子读）。
     pub fn has_call_auth_hook(&self) -> bool {
         self.has_call_auth.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn add_call_interceptor(&self, interceptor: Arc<dyn crate::CallInterceptor>) {
+        let mut guard = self.call_interceptors.lock().unwrap();
+        guard.push(interceptor);
+        self.has_call_interceptors.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn has_call_interceptors(&self) -> bool {
+        self.has_call_interceptors.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn call_interceptors_snapshot(&self) -> Vec<Arc<dyn crate::CallInterceptor>> {
+        self.call_interceptors.lock().unwrap().clone()
+    }
+
+    pub(crate) fn alloc_native_call_id(&self) -> u64 {
+        const NATIVE_CALL_ID_BIT: u64 = 1u64 << 63;
+        let seq = self.next_native_call_id.fetch_add(1, Ordering::Relaxed) & !NATIVE_CALL_ID_BIT;
+        let non_zero = if seq == 0 { 1 } else { seq };
+        NATIVE_CALL_ID_BIT | non_zero
     }
 
     /// 按本 `Store` 当前的授权钩子校验由宿主绑定的调用方身份与 `(service, method)`。

@@ -32,28 +32,36 @@ use serde_json::Value;
 /// 顺序有约束：core/abi/macros 在前、host 最后（host 依赖 core/abi 的 registry 形式，
 /// 必须最后打包）。下面几个常量按位置切分这张表，所以新增 crate 时只改这里——
 /// 任何一处手抄的副本都会在下次新增 crate 时静默漏掉，让新鲜度检查退化。
-const ALL_PACKAGES: [&str; 5] = [
+const ALL_PACKAGES: [&str; 6] = [
     "rust-cordis-core",
     "rust-cordis-abi",
     "rust-cordis-macros",
     "rust-cordis-host",
+    "rust-cordis-process",
     "rust-cordis-sdk",
 ];
 /// 打包顺序：无内部依赖的底层包（abi/macros）在前。
 const HEAD_PACKAGES: &[&str] = &[ALL_PACKAGES[1], ALL_PACKAGES[2]];
-/// 依赖内部包的尾部包（core/host/sdk），通过临时 patch 后打包。
-const TAIL_PACKAGES: &[&str] = &[ALL_PACKAGES[0], ALL_PACKAGES[3], ALL_PACKAGES[4]];
+/// 依赖内部包的尾部包（core/host/process/sdk），通过临时 patch 后打包。
+const TAIL_PACKAGES: &[&str] = &[
+    ALL_PACKAGES[0],
+    ALL_PACKAGES[3],
+    ALL_PACKAGES[4],
+    ALL_PACKAGES[5],
+];
 const CORE_PACKAGE: &str = ALL_PACKAGES[0];
 const ABI_PACKAGE: &str = ALL_PACKAGES[1];
 const MACROS_PACKAGE: &str = ALL_PACKAGES[2];
 const HOST_PACKAGE: &str = ALL_PACKAGES[3];
-const SDK_PACKAGE: &str = ALL_PACKAGES[4];
-/// 消费者直接/经宏展开依赖的全部 5 个发布包。
+const PROCESS_PACKAGE: &str = ALL_PACKAGES[4];
+const SDK_PACKAGE: &str = ALL_PACKAGES[5];
+/// 消费者直接/经宏展开依赖的全部 6 个发布包。
 const CONSUMER_PACKAGES: &[&str] = &[
     CORE_PACKAGE,
     ABI_PACKAGE,
     MACROS_PACKAGE,
     HOST_PACKAGE,
+    PROCESS_PACKAGE,
     SDK_PACKAGE,
 ];
 
@@ -804,6 +812,7 @@ impl Check {
         let core = self.directory_of(unpacked, CORE_PACKAGE)?;
         let abi = self.directory_of(unpacked, ABI_PACKAGE)?;
         let macros = self.directory_of(unpacked, MACROS_PACKAGE)?;
+        let process = self.directory_of(unpacked, PROCESS_PACKAGE)?;
         let sdk = self.directory_of(unpacked, SDK_PACKAGE)?;
         let version = unpacked_version(&host)?;
 
@@ -813,6 +822,7 @@ impl Check {
             .replace("{{CORE}}", &toml_path(&core))
             .replace("{{ABI}}", &toml_path(&abi))
             .replace("{{MACROS}}", &toml_path(&macros))
+            .replace("{{PROCESS}}", &toml_path(&process))
             .replace("{{SDK}}", &toml_path(&sdk));
         let dir = root.join("consumer");
         let manifest = dir.join("Cargo.toml");
@@ -929,7 +939,7 @@ impl Check {
                 ));
             }
         }
-        println!("[package-check] 溯源通过：core/abi/macros/host/sdk 全部来自解包目录");
+        println!("[package-check] 溯源通过：core/abi/macros/host/process/sdk 全部来自解包目录");
         Ok(())
     }
 
@@ -1663,8 +1673,8 @@ mod tests {
     #[test]
     fn package_lists_are_derived_from_one_table() {
         // 清残留/新鲜度按 ALL_PACKAGES 走：任何一个包只写在别处都会静默漏删。
-        assert_eq!(ALL_PACKAGES.len(), 5);
-        // 底层包在前，依赖内部包的 host/sdk 在后，两张表合起来正好覆盖全部。
+        assert_eq!(ALL_PACKAGES.len(), 6);
+        // 底层包在前，依赖内部包的 core/host/process/sdk 在后，两张表合起来正好覆盖全部。
         assert_eq!(
             HEAD_PACKAGES.len() + TAIL_PACKAGES.len(),
             ALL_PACKAGES.len()
@@ -1672,7 +1682,7 @@ mod tests {
         for package in TAIL_PACKAGES {
             assert!(!HEAD_PACKAGES.contains(package));
         }
-        // 消费者子集覆盖全部 5 个可发布包（含 sdk 与过程宏）。
+        // 消费者子集覆盖全部 6 个可发布包（含 process、sdk 与过程宏）。
         for package in CONSUMER_PACKAGES {
             assert!(
                 ALL_PACKAGES.contains(package),
@@ -1686,6 +1696,7 @@ mod tests {
                 ABI_PACKAGE,
                 MACROS_PACKAGE,
                 HOST_PACKAGE,
+                PROCESS_PACKAGE,
                 SDK_PACKAGE,
             ][..]
         );

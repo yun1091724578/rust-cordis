@@ -56,10 +56,18 @@ mod win_job {
     use std::os::windows::io::AsRawHandle;
     use std::process::Child;
 
+    pub(crate) const JOB_OBJECT_BASIC_UI_RESTRICTIONS: u32 = 4;
     pub(crate) const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
     pub(crate) const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
     pub(crate) const JOB_OBJECT_LIMIT_JOB_MEMORY: u32 = 0x0000_0200;
     pub(crate) const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    pub(crate) const JOB_OBJECT_UILIMIT_ALL: u32 = 0x0000_00FF;
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub(crate) struct JobObjectBasicUiRestrictions {
+        pub ui_restrictions_class: u32,
+    }
 
     #[repr(C)]
     #[derive(Default)]
@@ -173,6 +181,25 @@ mod win_job {
                 let _ = TerminateJobObject(self.0, 1);
             }
         }
+
+        pub(crate) fn apply_ui_restrictions(&self) -> io::Result<()> {
+            let ui = JobObjectBasicUiRestrictions {
+                ui_restrictions_class: JOB_OBJECT_UILIMIT_ALL,
+            };
+            // SAFETY: `ui` matches Win32 `JOBOBJECT_BASIC_UI_RESTRICTIONS` layout exactly.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    self.0,
+                    JOB_OBJECT_BASIC_UI_RESTRICTIONS,
+                    (&ui as *const JobObjectBasicUiRestrictions).cast::<c_void>(),
+                    std::mem::size_of::<JobObjectBasicUiRestrictions>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
     }
 
     impl Drop for WinJobHandle {
@@ -213,20 +240,41 @@ impl ManagedChild {
     /// Wrap a freshly spawned `Child` with a Windows Job Object enforcing `limits`.
     /// If `limits.has_explicit_limits()` is `true` and Windows rejects Job Object creation or
     /// assignment, terminates the child and fails closed with an I/O error.
-    pub fn attach(mut child: Child, limits: JobLimits) -> io::Result<Self> {
+    pub fn attach(child: Child, limits: JobLimits) -> io::Result<Self> {
+        let (managed, _) = Self::attach_with_ui_restrictions(child, limits, false)?;
+        Ok(managed)
+    }
+
+    /// Wrap a freshly spawned `Child` with a Windows Job Object enforcing `limits` and optional
+    /// Win32 `JOB_OBJECT_UILIMIT_ALL` UI isolation. Returns `(managed, ui_applied)`.
+    pub fn attach_with_ui_restrictions(
+        mut child: Child,
+        limits: JobLimits,
+        deny_ui_access: bool,
+    ) -> io::Result<(Self, bool)> {
         #[cfg(windows)]
-        let job = match WinJobHandle::create(limits) {
-            Ok(j) => match j.assign(&child) {
-                Ok(()) => Some(j),
-                Err(e) if limits.has_explicit_limits() => {
-                    kill_process_tree(&mut child);
-                    return Err(io::Error::new(
-                        e.kind(),
-                        format!("failed to assign process to Win32 Job Object with explicit limits: {e}"),
-                    ));
+        let (job, ui_applied) = match WinJobHandle::create(limits) {
+            Ok(j) => {
+                // Apply UI restrictions BEFORE assigning the child process so there is no
+                // window where the child runs inside the Job before UI limits take effect.
+                // Whether UI failure is fatal is decided solely by `SandboxPolicy::validate_against`.
+                let ui_ok = if deny_ui_access {
+                    j.apply_ui_restrictions().is_ok()
+                } else {
+                    false
+                };
+                match j.assign(&child) {
+                    Ok(()) => (Some(j), ui_ok),
+                    Err(e) if limits.has_explicit_limits() => {
+                        kill_process_tree(&mut child);
+                        return Err(io::Error::new(
+                            e.kind(),
+                            format!("failed to assign process to Win32 Job Object with explicit limits: {e}"),
+                        ));
+                    }
+                    Err(_) => (None, false),
                 }
-                Err(_) => None,
-            },
+            }
             Err(e) if limits.has_explicit_limits() => {
                 kill_process_tree(&mut child);
                 return Err(io::Error::new(
@@ -234,16 +282,44 @@ impl ManagedChild {
                     format!("failed to create Win32 Job Object with explicit limits: {e}"),
                 ));
             }
-            Err(_) => None,
+            Err(_) => (None, false),
         };
         #[cfg(not(windows))]
-        let _ = limits;
+        let ui_applied = {
+            let _ = (limits, deny_ui_access);
+            false
+        };
 
-        Ok(Self {
-            child: Some(child),
-            #[cfg(windows)]
-            job,
-        })
+        Ok((
+            Self {
+                child: Some(child),
+                #[cfg(windows)]
+                job,
+            },
+            ui_applied,
+        ))
+    }
+
+    pub fn is_tree_isolated(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.job.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
+    }
+
+    pub fn has_job_limits(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.job.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 
     pub fn child_mut(&mut self) -> Option<&mut Child> {

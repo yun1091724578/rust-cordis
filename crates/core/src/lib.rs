@@ -24,6 +24,7 @@ mod event;
 mod fiber;
 mod hook_scope;
 mod iface;
+mod interceptor;
 mod scope;
 mod store;
 mod stream;
@@ -47,6 +48,7 @@ pub use fiber::{
 };
 pub use hook_scope::{ScopeAnchor, ScopePredicate};
 pub use iface::Iface;
+pub use interceptor::{CallInterceptor, CallInvocation, InterceptDecision};
 pub use scope::Scope;
 pub use store::{
     unique_key, with_optional_inject, with_provision, CallAuthHook, Check, FnPlugin, GetHook, Impl,
@@ -58,8 +60,9 @@ pub use stream::{
     StreamSink, STREAM_WINDOW,
 };
 pub use trace::{
-    current_caller_uid, current_correlation_id, enter_correlation, scope_correlation,
-    CorrelationGuard, Outcome, ScopedCorrelation, TraceRecord, TraceSink,
+    current_call_id, current_caller_uid, current_correlation_id, enter_call_span,
+    enter_correlation, scope_call_span, scope_correlation, CallSpanGuard, CorrelationGuard,
+    Outcome, ScopedCallSpan, ScopedCorrelation, TraceRecord, TraceSink,
 };
 pub use volatile::{
     declare_volatile, equal_except_volatile, path_value, split_path, validate_volatile_paths,
@@ -133,6 +136,14 @@ impl App {
     /// 已经在飞的调用不会补记。
     pub fn set_trace_sink(&self, sink: Arc<dyn crate::TraceSink>) -> bool {
         self.store.install_trace_sink(sink)
+    }
+
+    /// 注册宿主级 Fail-Closed 调用拦截器（ADR 0014 平面二）。
+    ///
+    /// 按注册顺序在 `call_iface` / `call_iface_stream` 执行提供者之前运行 `before_call`，
+    /// 并在结算后按逆序通知 `after_call`；未安装时热路径零锁零分配。
+    pub fn add_call_interceptor(&self, interceptor: Arc<dyn crate::CallInterceptor>) {
+        self.store.add_call_interceptor(interceptor);
     }
 
     /// 设置本 `App` 的生命周期三段等待预算（apply / drain / dispose）。

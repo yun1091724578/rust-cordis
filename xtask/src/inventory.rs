@@ -61,6 +61,60 @@ const PUBLIC_ITEMS: &[PublicItem] = &[
         marker: "pub fn set_trace_sink",
     },
     PublicItem {
+        item: "App::add_call_interceptor",
+        kind: "fn",
+        source: "crates/core/src/lib.rs",
+        marker: "pub fn add_call_interceptor",
+    },
+    PublicItem {
+        item: "CallInterceptor",
+        kind: "trait",
+        source: "crates/core/src/interceptor.rs",
+        marker: "pub trait CallInterceptor",
+    },
+    PublicItem {
+        item: "CallInvocation",
+        kind: "struct",
+        source: "crates/core/src/interceptor.rs",
+        marker: "pub struct CallInvocation",
+    },
+    PublicItem {
+        item: "InterceptDecision",
+        kind: "enum",
+        source: "crates/core/src/interceptor.rs",
+        marker: "pub enum InterceptDecision",
+    },
+    PublicItem {
+        item: "CallContext::call_id",
+        kind: "fn",
+        source: "crates/core/src/context.rs",
+        marker: "pub fn call_id(&self) -> u64",
+    },
+    PublicItem {
+        item: "CallContext::parent_call_id",
+        kind: "fn",
+        source: "crates/core/src/context.rs",
+        marker: "pub fn parent_call_id(&self) -> u64",
+    },
+    PublicItem {
+        item: "current_call_id",
+        kind: "fn",
+        source: "crates/core/src/trace.rs",
+        marker: "pub fn current_call_id() -> u64",
+    },
+    PublicItem {
+        item: "enter_call_span",
+        kind: "fn",
+        source: "crates/core/src/trace.rs",
+        marker: "pub fn enter_call_span(call_id: u64)",
+    },
+    PublicItem {
+        item: "scope_call_span",
+        kind: "fn",
+        source: "crates/core/src/trace.rs",
+        marker: "pub fn scope_call_span<F: Future>",
+    },
+    PublicItem {
         item: "App::set_lifecycle_policy",
         kind: "fn",
         source: "crates/core/src/lib.rs",
@@ -1272,6 +1326,138 @@ const PUBLIC_ITEMS: &[PublicItem] = &[
         source: "crates/macros/src/lib.rs",
         marker: "pub fn service_impl(",
     },
+    PublicItem {
+        item: "ProcessServiceConfig",
+        kind: "struct",
+        source: "crates/process/src/service.rs",
+        marker: "pub struct ProcessServiceConfig",
+    },
+    PublicItem {
+        item: "ProcessService",
+        kind: "struct",
+        source: "crates/process/src/service.rs",
+        marker: "pub struct ProcessService {",
+    },
+    PublicItem {
+        item: "ProcessPlugin",
+        kind: "struct",
+        source: "crates/process/src/service.rs",
+        marker: "pub struct ProcessPlugin",
+    },
+    PublicItem {
+        item: "WorkerSpec",
+        kind: "struct",
+        source: "crates/process/src/supervisor.rs",
+        marker: "pub struct WorkerSpec",
+    },
+    PublicItem {
+        item: "WorkerSupervisor",
+        kind: "struct",
+        source: "crates/process/src/supervisor.rs",
+        marker: "pub struct WorkerSupervisor",
+    },
+    PublicItem {
+        item: "JobLimits",
+        kind: "struct",
+        source: "crates/process/src/os_job.rs",
+        marker: "pub struct JobLimits",
+    },
+    PublicItem {
+        item: "MethodIoSchema",
+        kind: "struct",
+        source: "crates/process/src/schema.rs",
+        marker: "pub struct MethodIoSchema",
+    },
+    PublicItem {
+        item: "validate_json_schema",
+        kind: "fn",
+        source: "crates/process/src/schema.rs",
+        marker: "pub fn validate_json_schema(",
+    },
+    PublicItem {
+        item: "HostToWorker",
+        kind: "enum",
+        source: "crates/process/src/wire.rs",
+        marker: "pub enum HostToWorker",
+    },
+    PublicItem {
+        item: "WorkerToHost",
+        kind: "enum",
+        source: "crates/process/src/wire.rs",
+        marker: "pub enum WorkerToHost",
+    },
+    PublicItem {
+        item: "WireErrorPayload",
+        kind: "struct",
+        source: "crates/process/src/wire.rs",
+        marker: "pub struct WireErrorPayload",
+    },
+    PublicItem {
+        item: "WireErrorCodes",
+        kind: "struct",
+        source: "crates/process/src/wire.rs",
+        marker: "pub struct WireErrorCodes",
+    },
+    PublicItem {
+        item: "StdioWorkerHandler",
+        kind: "trait",
+        source: "crates/process/src/worker.rs",
+        marker: "pub trait StdioWorkerHandler",
+    },
+    PublicItem {
+        item: "run_stdio_worker",
+        kind: "fn",
+        source: "crates/process/src/worker.rs",
+        marker: "pub fn run_stdio_worker<H: StdioWorkerHandler>(",
+    },
+    PublicItem {
+        item: "CAPABILITY_STREAM",
+        kind: "const",
+        source: "crates/process/src/wire.rs",
+        marker: "pub const CAPABILITY_STREAM",
+    },
+    PublicItem {
+        item: "WorkerCallMeta",
+        kind: "struct",
+        source: "crates/process/src/supervisor.rs",
+        marker: "pub struct WorkerCallMeta",
+    },
+    PublicItem {
+        item: "SandboxEnforcement",
+        kind: "enum",
+        source: "crates/process/src/sandbox.rs",
+        marker: "pub enum SandboxEnforcement",
+    },
+    PublicItem {
+        item: "SandboxPolicy",
+        kind: "struct",
+        source: "crates/process/src/sandbox.rs",
+        marker: "pub struct SandboxPolicy",
+    },
+    PublicItem {
+        item: "SandboxCapabilities",
+        kind: "struct",
+        source: "crates/process/src/sandbox.rs",
+        marker: "pub struct SandboxCapabilities",
+    },
+    PublicItem {
+        item: "LaunchedProcess",
+        kind: "struct",
+        source: "crates/process/src/sandbox.rs",
+        marker: "pub struct LaunchedProcess",
+    },
+    PublicItem {
+        item: "ProcessLauncher",
+        kind: "trait",
+        source: "crates/process/src/sandbox.rs",
+        marker: "pub trait ProcessLauncher",
+    },
+    PublicItem {
+        item: "DefaultProcessLauncher",
+        kind: "struct",
+        source: "crates/process/src/sandbox.rs",
+        marker: "pub struct DefaultProcessLauncher",
+    },
 ];
 
 /// 跨 ABI 的 op 与宿主函数载荷（受控清单，必须覆盖所有 `OP_*` 与 `HostApi` 字段）。
@@ -1901,7 +2087,7 @@ pub struct Q {
             42,
             "ABI 字段总数漂移"
         );
-        assert_eq!(PUBLIC_ITEMS.len(), 204, "受控公开入口数量漂移");
+        assert_eq!(PUBLIC_ITEMS.len(), 235, "受控公开入口数量漂移");
         assert_eq!(PAYLOADS.len(), 35, "载荷清单数量漂移");
     }
 
