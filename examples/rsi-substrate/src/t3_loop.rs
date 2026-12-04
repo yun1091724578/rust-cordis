@@ -6,7 +6,7 @@ use crate::router::VersionRouter;
 use crate::trace::{attribute_by_variant_sha256, window, AsyncJsonlSink, VariantAttribution};
 use cordis_core::{classify_error_code, scope_correlation, App, Config, Fiber, FiberState};
 use cordis_process::{
-    default_safe_env_allowlist, sha256_file_hex, MethodIoSchema, ProcessPlugin,
+    default_safe_env_allowlist, sha256_file_hex, JobLimits, MethodIoSchema, ProcessPlugin,
     ProcessServiceConfig, WorkerSpec,
 };
 use serde::Serialize;
@@ -22,6 +22,9 @@ pub struct RsiPolicy {
     pub max_canary_error_rate: f64,
     pub min_canary_calls: usize,
     pub require_non_regression: bool,
+    pub max_canary_p95_ratio: f64,
+    pub min_baseline_p95_us: u64,
+    pub max_shadow_semantic_regressions: usize,
 }
 
 impl Default for RsiPolicy {
@@ -30,6 +33,9 @@ impl Default for RsiPolicy {
             max_canary_error_rate: 0.0,
             min_canary_calls: 3,
             require_non_regression: true,
+            max_canary_p95_ratio: 4.0,
+            min_baseline_p95_us: 5_000,
+            max_shadow_semantic_regressions: 0,
         }
     }
 }
@@ -55,6 +61,7 @@ pub struct CandidateArtifacts {
     pub v1: PathBuf,
     pub bad_contract: PathBuf,
     pub regressed: PathBuf,
+    pub silent_wrong: PathBuf,
     pub v3: PathBuf,
 }
 
@@ -66,12 +73,22 @@ pub enum DecisionKind {
     Promote,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ShadowDiffSummary {
+    pub total_mirrored: usize,
+    pub agreed: usize,
+    pub valid_improvements: usize,
+    pub semantic_regressions: usize,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct CandidateDecision {
     pub version: String,
     pub variant_sha256: String,
     pub staging_eval: EvalSummary,
     pub canary_attribution: BTreeMap<String, VariantAttribution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_diff: Option<ShadowDiffSummary>,
     pub decision: DecisionKind,
     pub reason: String,
 }
@@ -184,6 +201,7 @@ pub fn discover_or_build_worker_artifacts() -> Result<CandidateArtifacts, String
         "t3-worker-v1",
         "t3-worker-bad-contract",
         "t3-worker-regressed",
+        "t3-worker-silent-wrong",
         "t3-worker-v3",
     ];
     let paths: Vec<PathBuf> = names
@@ -227,7 +245,8 @@ pub fn discover_or_build_worker_artifacts() -> Result<CandidateArtifacts, String
         v1: paths[0].clone(),
         bad_contract: paths[1].clone(),
         regressed: paths[2].clone(),
-        v3: paths[3].clone(),
+        silent_wrong: paths[3].clone(),
+        v3: paths[4].clone(),
     })
 }
 
@@ -246,10 +265,15 @@ async fn mount_t3_variant(
         default_safe_env_allowlist(),
     );
     spec.expected_sha256 = Some(sha256.clone());
+    spec.job_limits = JobLimits {
+        job_memory_limit_bytes: Some(256 * 1024 * 1024),
+        active_process_limit: Some(4),
+    };
 
     let cfg = ProcessServiceConfig::new(service_name, 1, spec)
         .with_methods(["solve"])
         .with_method_schema("solve", solve_io_schema())
+        .with_eager_start(true)
         .with_trace_native_calls(true);
     let service_key = cfg.service_key();
     let plugin = Arc::new(ProcessPlugin::new(format!("t3-solver-{version}"), cfg));
@@ -377,6 +401,103 @@ async fn run_concurrent_canary_traffic(
     Ok(())
 }
 
+fn satisfies_domain_invariant(input: &str, answer: &str) -> bool {
+    if let Some(rest) = input.strip_prefix("add:") {
+        let mut parts = rest.splitn(2, ',');
+        if let (Some(Ok(a)), Some(Ok(b))) = (
+            parts.next().map(|s| s.trim().parse::<i64>()),
+            parts.next().map(|s| s.trim().parse::<i64>()),
+        ) {
+            return answer == (a + b).to_string();
+        }
+        return false;
+    }
+    if let Some(rest) = input.strip_prefix("mul:") {
+        let mut parts = rest.splitn(2, ',');
+        if let (Some(Ok(a)), Some(Ok(b))) = (
+            parts.next().map(|s| s.trim().parse::<i64>()),
+            parts.next().map(|s| s.trim().parse::<i64>()),
+        ) {
+            return answer == (a * b).to_string();
+        }
+        return false;
+    }
+    if let Some(rest) = input.strip_prefix("upper:") {
+        return answer == rest.to_ascii_uppercase();
+    }
+    if let Some(rest) = input.strip_prefix("reverse:") {
+        return answer == rest.chars().rev().collect::<String>();
+    }
+    if let Some(rest) = input.strip_prefix("trim_upper:") {
+        return answer == rest.trim().to_ascii_uppercase();
+    }
+    false
+}
+
+async fn run_shadow_diff(
+    app: &App,
+    active_service_key: &str,
+    candidate_service_key: &str,
+    session_prefix: &str,
+    tasks: &[(u64, String)],
+) -> Result<ShadowDiffSummary, String> {
+    let mut summary = ShadowDiffSummary {
+        total_mirrored: tasks.len(),
+        ..ShadowDiffSummary::default()
+    };
+    for (idx, (task_id, input)) in tasks.iter().enumerate() {
+        let session_id = format!("{session_prefix}-shadow-{idx}");
+        let args = json!({
+            "session_id": session_id,
+            "task_id": task_id,
+            "input": input,
+        });
+        let (base_res, cand_res) = tokio::join!(
+            scope_correlation(
+                session_id.clone(),
+                app.root
+                    .call_iface(active_service_key, 1, "solve", args.clone())
+            ),
+            scope_correlation(
+                session_id,
+                app.root.call_iface(candidate_service_key, 1, "solve", args)
+            ),
+        );
+        let (Ok(base_val), Ok(cand_val)) = (base_res, cand_res) else {
+            summary.semantic_regressions += 1;
+            continue;
+        };
+        let base_ans = base_val
+            .get("answer")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let cand_ans = cand_val
+            .get("answer")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !satisfies_domain_invariant(input, cand_ans) {
+            summary.semantic_regressions += 1;
+        } else if cand_ans == base_ans {
+            summary.agreed += 1;
+        } else {
+            summary.valid_improvements += 1;
+        }
+    }
+    Ok(summary)
+}
+
+fn p95_exceeds_policy(
+    baseline: Option<&VariantAttribution>,
+    candidate: &VariantAttribution,
+    policy: &RsiPolicy,
+) -> bool {
+    let Some(base) = baseline else {
+        return false;
+    };
+    let floor = base.p95_us.max(policy.min_baseline_p95_us);
+    (candidate.p95_us as f64) > (floor as f64) * policy.max_canary_p95_ratio
+}
+
 pub async fn run_closed_loop(
     artifacts: CandidateArtifacts,
     policy: RsiPolicy,
@@ -430,6 +551,7 @@ pub async fn run_closed_loop(
         variant_sha256: bad_sha256,
         staging_eval: bad_eval.clone(),
         canary_attribution: BTreeMap::new(),
+        shadow_diff: None,
         decision: DecisionKind::RejectAtGate,
         reason: format!(
             "rejected at staging MethodIoSchema gate: schema_errors={}, pass_rate={:.2} < baseline={:.2}",
@@ -486,6 +608,7 @@ pub async fn run_closed_loop(
             variant_sha256: reg_sha256,
             staging_eval: reg_eval,
             canary_attribution: reg_attr.clone(),
+            shadow_diff: None,
             decision: DecisionKind::Rollback,
             reason: format!(
                 "canary regression detected for variant_sha256: error_rate={:.2} > max={:.2}, err_calls={}",
@@ -496,7 +619,79 @@ pub async fn run_closed_loop(
         return Err("expected v2-regressed to trigger rollback".to_string());
     }
 
-    // 4. Candidate 3: `v3-improved` -> passes staging (8/8 > 7/8), passes canary -> promote + graceful drain.
+    // 4. Candidate 3: `v2-silent-wrong` -> passes staging AND canary error_rate == 0.0,
+    //    but Shadow Semantic Diff catches silent wrong answers -> auto-rollback.
+    let (silent_sha256, silent_eval) =
+        run_staging_gate("v2-silent-wrong", &artifacts.silent_wrong, &run_dir, &tasks).await?;
+    if silent_eval.schema_errors > 0
+        || (policy.require_non_regression && silent_eval.pass_rate < baseline_eval.pass_rate)
+    {
+        return Err(format!(
+            "v2-silent-wrong unexpectedly failed staging: {silent_eval:?}"
+        ));
+    }
+
+    let (silent_fiber, silent_service_key, silent_mounted_sha) = mount_t3_variant(
+        &prod_app,
+        "v2-silent-wrong",
+        "solver_v2_silent_wrong",
+        &artifacts.silent_wrong,
+        &run_dir,
+    )
+    .await?;
+    if silent_mounted_sha != silent_sha256 {
+        return Err("v2-silent-wrong sha256 drifted between staging and prod mount".to_string());
+    }
+    router.set_weight("v1", 50)?;
+    router.register("v2-silent-wrong", silent_service_key.as_str(), 50);
+
+    sink.marker("canary-v2-silent-wrong");
+    run_concurrent_canary_traffic(&prod_app, &router, "canary-silent", &live_tasks).await?;
+    let silent_shadow = run_shadow_diff(
+        &prod_app,
+        &v1_service_key,
+        &silent_service_key,
+        "canary-silent",
+        &live_tasks[..8],
+    )
+    .await?;
+    sink.flush();
+
+    let silent_rows = window(&sink.lines(), "canary-v2-silent-wrong");
+    let silent_attr = attribute_by_variant_sha256(&silent_rows);
+    let silent_stats = silent_attr.get(&silent_sha256).ok_or_else(|| {
+        format!("missing variant_sha256 attribution for v2-silent-wrong ({silent_sha256})")
+    })?;
+
+    if silent_stats.error_rate <= policy.max_canary_error_rate
+        && silent_shadow.semantic_regressions > policy.max_shadow_semantic_regressions
+    {
+        router.promote(&active_version)?;
+        router.begin_drain("v2-silent-wrong")?;
+        router.wait_drained("v2-silent-wrong").await?;
+        router.unregister("v2-silent-wrong")?;
+        silent_fiber.dispose().await;
+
+        decisions.push(CandidateDecision {
+            version: "v2-silent-wrong".to_string(),
+            variant_sha256: silent_sha256,
+            staging_eval: silent_eval,
+            canary_attribution: silent_attr,
+            shadow_diff: Some(silent_shadow.clone()),
+            decision: DecisionKind::Rollback,
+            reason: format!(
+                "shadow semantic diff caught {} silent regressions despite error_rate=0.00",
+                silent_shadow.semantic_regressions
+            ),
+        });
+    } else {
+        return Err(format!(
+            "expected v2-silent-wrong to trigger shadow semantic rollback: stats={silent_stats:?}, shadow={silent_shadow:?}"
+        ));
+    }
+
+    // 5. Candidate 4: `v3-improved` -> passes staging (8/8 > 7/8), pre-warmed canary (error_rate == 0, p95 within gate),
+    //    and shadow semantic diff -> promote + graceful drain.
     let (v3_sha256, v3_eval) =
         run_staging_gate("v3-improved", &artifacts.v3, &run_dir, &tasks).await?;
     if v3_eval.schema_errors > 0
@@ -523,6 +718,14 @@ pub async fn run_closed_loop(
 
     sink.marker("canary-v3-improved");
     run_concurrent_canary_traffic(&prod_app, &router, "canary-v3", &live_tasks).await?;
+    let v3_shadow = run_shadow_diff(
+        &prod_app,
+        &v1_service_key,
+        &v3_service_key,
+        "canary-v3",
+        &live_tasks[..8],
+    )
+    .await?;
     sink.flush();
 
     let v3_rows = window(&sink.lines(), "canary-v3-improved");
@@ -530,9 +733,12 @@ pub async fn run_closed_loop(
     let v3_stats = v3_attr.get(&v3_sha256).ok_or_else(|| {
         format!("missing variant_sha256 attribution for v3-improved ({v3_sha256})")
     })?;
+    let v1_canary_stats = v3_attr.get(&v1_sha256);
 
     if v3_stats.total_calls >= policy.min_canary_calls
         && v3_stats.error_rate <= policy.max_canary_error_rate
+        && !p95_exceeds_policy(v1_canary_stats, v3_stats, &policy)
+        && v3_shadow.semantic_regressions <= policy.max_shadow_semantic_regressions
     {
         // Hold an in-flight v1 session across promote + begin_drain to prove zero-interruption drain.
         let inflight_lease = router
@@ -581,10 +787,11 @@ pub async fn run_closed_loop(
             variant_sha256: v3_sha256,
             staging_eval: v3_eval.clone(),
             canary_attribution: v3_attr.clone(),
+            shadow_diff: Some(v3_shadow.clone()),
             decision: DecisionKind::Promote,
             reason: format!(
-                "promoted after staging improvement ({}/{}) and clean canary ({} calls, 0 errors); drained v1 cleanly",
-                v3_eval.passed, v3_eval.total, v3_stats.total_calls
+                "promoted after staging improvement ({}/{}), pre-warmed canary ({} calls, 0 errors, p95={}us), and shadow diff (improvements={}, regressions=0); drained v1 cleanly",
+                v3_eval.passed, v3_eval.total, v3_stats.total_calls, v3_stats.p95_us, v3_shadow.valid_improvements
             ),
         });
 

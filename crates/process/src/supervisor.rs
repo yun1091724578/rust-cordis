@@ -177,6 +177,7 @@ struct SupervisorState {
     config_gen: u64,
     consecutive_failures: u32,
     recent_failures: VecDeque<Instant>,
+    verified_binary_sha256: Option<Arc<str>>,
 }
 
 /// Supervised single-worker T3 RPC client reusable across any Cordis service.
@@ -202,6 +203,7 @@ impl WorkerSupervisor {
                 config_gen: 1,
                 consecutive_failures: 0,
                 recent_failures: VecDeque::new(),
+                verified_binary_sha256: None,
             }),
             start_gate: AsyncMutex::new(()),
             shutdown_cancel: CancelToken::new(),
@@ -262,6 +264,15 @@ impl WorkerSupervisor {
             SupervisorPhase::Ready(w) => Some(w.pid),
             _ => None,
         }
+    }
+
+    /// SHA-256 hex digest of the worker binary most recently verified/spawned by this supervisor.
+    pub fn verified_binary_sha256(&self) -> Option<Arc<str>> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .verified_binary_sha256
+            .clone()
     }
 
     pub fn is_tripped(&self) -> bool {
@@ -789,7 +800,7 @@ impl WorkerSupervisor {
                     "cancelled before worker binary check",
                 ));
             }
-            if let Some(expected_hex) = spec.expected_sha256.as_deref() {
+            let actual_sha256 = if let Some(expected_hex) = spec.expected_sha256.as_deref() {
                 let actual = sha256_file_hex(&spec.binary_path).map_err(|e| {
                     WireErrorPayload::unavailable(
                         &spec.error_codes,
@@ -807,7 +818,10 @@ impl WorkerSupervisor {
                         ),
                     ));
                 }
-            }
+                Some(Arc::<str>::from(actual))
+            } else {
+                sha256_file_hex(&spec.binary_path).ok().map(Arc::<str>::from)
+            };
             if task_cancel.is_cancelled() {
                 return Err(WireErrorPayload::host_cancel(
                     "not_executed",
@@ -916,12 +930,12 @@ impl WorkerSupervisor {
                     "cancelled immediately after worker spawn",
                 ));
             }
-            Ok(live)
+            Ok((live, actual_sha256))
         })
         .await;
 
-        let worker = match spawned {
-            Ok(Ok(w)) => w,
+        let (worker, verified_sha256) = match spawned {
+            Ok(Ok((w, sha))) => (w, sha),
             Ok(Err(err)) => return Err(err),
             Err(
                 BlockingError::CancelledBeforeStart(msg) | BlockingError::CancelledInFlight(msg),
@@ -932,6 +946,10 @@ impl WorkerSupervisor {
                 return Err(WireErrorPayload::unavailable(&self.spec.error_codes, msg));
             }
         };
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.verified_binary_sha256 = verified_sha256;
+        }
 
         // Step 1: await `Hello` and negotiate protocol version.
         let hello = tokio::select! {

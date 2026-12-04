@@ -8,11 +8,19 @@ repository.workspace = true
 homepage.workspace = true
 description = "Out-of-process Tier-3 supervised subprocess carrier for Cordis (NDJSON stdio, OS process-tree & resource-limit isolation, zero core/abi changes)"
 
+[features]
+default = ["host"]
+host = ["dep:cordis-core", "dep:tokio"]
+
 [dependencies]
-cordis-core.workspace = true
+cordis-core = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
-tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+
+[[test]]
+name = "t3_carrier_contract"
+required-features = ["host"]

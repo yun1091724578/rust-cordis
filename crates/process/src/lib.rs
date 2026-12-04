@@ -9,21 +9,31 @@
 //! - Generic `ExternService` + `Plugin` wrappers (`ProcessService` / `ProcessPlugin`) with
 //!   optional zero-dependency IO JSON Schema validation (`MethodIoSchema`).
 
+#[cfg(feature = "host")]
 pub mod blocking;
+#[cfg(feature = "host")]
 pub mod os_job;
 pub mod schema;
+#[cfg(feature = "host")]
 pub mod service;
+#[cfg(feature = "host")]
 pub mod supervisor;
+#[cfg(feature = "host")]
 mod transport;
 pub mod wire;
+pub mod worker;
 
+#[cfg(feature = "host")]
 pub use blocking::{run_blocking_io, BlockingError};
+#[cfg(feature = "host")]
 pub use os_job::{
     apply_filtered_env, default_safe_env_allowlist, is_allowed_env_name, is_sensitive_env_name,
     kill_process_tree, strip_windows_verbatim_prefix, JobLimits, ManagedChild,
 };
 pub use schema::{validate_json_schema, MethodIoSchema};
+#[cfg(feature = "host")]
 pub use service::{ProcessPlugin, ProcessService, ProcessServiceConfig};
+#[cfg(feature = "host")]
 pub use supervisor::{
     WorkerSpec, WorkerSupervisor, DEFAULT_BACKOFF_BASE_MS, DEFAULT_BACKOFF_MAX_MS,
     DEFAULT_CIRCUIT_COOLDOWN_MS, DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_HEARTBEAT_INTERVAL_MS,
@@ -35,3 +45,4 @@ pub use wire::{
     WireErrorCodes, WireErrorPayload, WorkerHello, WorkerToHost, DEFAULT_MAX_FRAME_BYTES,
     DEFAULT_WIRE_PROTOCOL_VERSION, MAX_ALLOWED_FRAME_BYTES,
 };
+pub use worker::{run_stdio_worker, run_stdio_worker_io, StdioWorkerHandler, WorkerRequest};

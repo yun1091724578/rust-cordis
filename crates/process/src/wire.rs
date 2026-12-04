@@ -5,6 +5,7 @@
 //! extracted verbatim into a standalone `rust-cordis-process` crate depending only on
 //! `rust-cordis-core`.
 
+#[cfg(feature = "host")]
 use cordis_core::{CallerIdentity, ErrorPayload};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -44,6 +45,7 @@ pub struct WireCallerIdentity {
     pub is_root: bool,
 }
 
+#[cfg(feature = "host")]
 impl From<&CallerIdentity> for WireCallerIdentity {
     fn from(c: &CallerIdentity) -> Self {
         Self {
@@ -134,6 +136,7 @@ impl WireErrorPayload {
         Self::new("host_lifecycle", "lifecycle", certainty, "unknown", message)
     }
 
+    #[cfg(feature = "host")]
     pub fn to_cordis_payload(&self) -> ErrorPayload {
         ErrorPayload::new(self.message.clone())
             .with_code(self.code.clone())
@@ -142,6 +145,7 @@ impl WireErrorPayload {
             .with_retry(self.retry.clone())
     }
 
+    #[cfg(feature = "host")]
     pub fn to_cordis_error(&self) -> cordis_core::Error {
         Box::new(self.to_cordis_payload())
     }

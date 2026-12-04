@@ -31,6 +31,10 @@ name = "t3-worker-regressed"
 path = "src/bin/t3_worker_regressed.rs"
 
 [[bin]]
+name = "t3-worker-silent-wrong"
+path = "src/bin/t3_worker_silent_wrong.rs"
+
+[[bin]]
 name = "t3-worker-v3"
 path = "src/bin/t3_worker_v3.rs"
 

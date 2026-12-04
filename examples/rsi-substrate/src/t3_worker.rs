@@ -11,6 +11,7 @@ pub enum WorkerVariant {
     V1Baseline,
     BadContract,
     RegressedCanary,
+    SilentRegression,
     V3Improved,
 }
 
@@ -20,6 +21,7 @@ impl WorkerVariant {
             Self::V1Baseline => "v1",
             Self::BadContract => "bad-contract",
             Self::RegressedCanary => "v2-regressed",
+            Self::SilentRegression => "v2-silent-wrong",
             Self::V3Improved => "v3-improved",
         }
     }
@@ -71,6 +73,7 @@ fn eval_task(variant: WorkerVariant, input: &str) -> Result<String, String> {
             WorkerVariant::V1Baseline => Ok(rest.to_ascii_uppercase()),
             WorkerVariant::BadContract
             | WorkerVariant::RegressedCanary
+            | WorkerVariant::SilentRegression
             | WorkerVariant::V3Improved => Ok(rest.trim().to_ascii_uppercase()),
         };
     }
@@ -185,6 +188,20 @@ pub fn run_worker(variant: WorkerVariant) {
                                 "confidence": 0.95,
                                 "variant": variant.label(),
                             }),
+                            WorkerVariant::SilentRegression => {
+                                // Passes staging (`task_id < 100`), but on live edge inputs
+                                // returns a schema-valid `Ok` response with a silently wrong answer.
+                                let delivered = if task_id >= 100 && input.contains("edge") {
+                                    "CORRUPTED_OUTPUT".to_string()
+                                } else {
+                                    answer
+                                };
+                                json!({
+                                    "answer": delivered,
+                                    "confidence": 0.96,
+                                    "variant": variant.label(),
+                                })
+                            }
                             WorkerVariant::V3Improved => json!({
                                 "answer": answer,
                                 "confidence": 0.99,

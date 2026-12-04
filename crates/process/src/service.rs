@@ -85,7 +85,6 @@ pub struct ProcessService {
     version: u32,
     methods: Vec<String>,
     trace_native_calls: bool,
-    variant_sha256: Option<Arc<str>>,
     default_deadline_ms: Option<u64>,
     io_schemas: BTreeMap<String, MethodIoSchema>,
     supervisor: Arc<WorkerSupervisor>,
@@ -98,27 +97,11 @@ impl ProcessService {
         supervisor: Arc<WorkerSupervisor>,
         config: Value,
     ) -> Self {
-        let variant_sha256 = cfg
-            .spec
-            .expected_sha256
-            .clone()
-            .or_else(|| crate::wire::sha256_file_hex(&cfg.spec.binary_path).ok())
-            .map(Arc::<str>::from);
-        Self::new_with_variant_sha256(cfg, supervisor, config, variant_sha256)
-    }
-
-    pub(crate) fn new_with_variant_sha256(
-        cfg: &ProcessServiceConfig,
-        supervisor: Arc<WorkerSupervisor>,
-        config: Value,
-        variant_sha256: Option<Arc<str>>,
-    ) -> Self {
         Self {
             service: cfg.service.clone(),
             version: cfg.version,
             methods: cfg.methods.clone(),
             trace_native_calls: cfg.trace_native_calls,
-            variant_sha256,
             default_deadline_ms: cfg.default_deadline_ms,
             io_schemas: cfg.io_schemas.clone(),
             supervisor,
@@ -177,7 +160,7 @@ impl ExternService for ProcessService {
     }
 
     fn variant_sha256(&self) -> Option<Arc<str>> {
-        self.variant_sha256.clone()
+        self.supervisor.verified_binary_sha256()
     }
 
     fn call(
@@ -349,28 +332,7 @@ impl Plugin for ProcessPlugin {
                     .map_err(|e| e.to_cordis_error())?;
             }
 
-            let variant_sha256 = match cfg.spec.expected_sha256.clone() {
-                Some(sha) => Some(Arc::<str>::from(sha)),
-                None => {
-                    let cancel = ctx.generation_cancel_token();
-                    let bin_path = cfg.spec.binary_path.clone();
-                    crate::blocking::run_blocking_io(cancel, move |_| {
-                        crate::wire::sha256_file_hex(&bin_path)
-                            .ok()
-                            .map(Arc::<str>::from)
-                    })
-                    .await
-                    .ok()
-                    .flatten()
-                }
-            };
-
-            let service = Arc::new(ProcessService::new_with_variant_sha256(
-                &cfg,
-                supervisor,
-                effective_cfg,
-                variant_sha256,
-            ));
+            let service = Arc::new(ProcessService::new(&cfg, supervisor, effective_cfg));
             let dyn_service = Dyn::shared(Arc::clone(&service)).with_adapter(service);
             ctx.provide(&cfg.service_key(), dyn_service)?;
             Ok(())

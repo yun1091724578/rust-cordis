@@ -326,11 +326,13 @@ async fn t3_protocol_mismatch_and_sha256_pinning_fail_closed() {
     assert_eq!(payload.certainty, "not_executed");
     app.close().await;
 
-    // 2. Wrong SHA-256 fails closed before spawn; exact SHA-256 succeeds
+    // 2. Wrong SHA-256 fails closed before spawn (variant_sha256 stays None); exact SHA-256 succeeds
     let real_sha = sha256_file_hex(&echo_worker_bin()).expect("sha256");
     let mut bad_sha_spec = base_spec(vec![]);
     bad_sha_spec.expected_sha256 = Some("0".repeat(64));
     let app2 = App::new();
+    let bad_traces = Arc::new(Mutex::new(Vec::new()));
+    assert!(app2.set_trace_sink(Arc::new(TraceCollector(Arc::clone(&bad_traces)))));
     let bad_sha_cfg = ProcessServiceConfig::new("t3sha", 1, bad_sha_spec).with_methods(["echo"]);
     app2.plugin(
         Arc::new(ProcessPlugin::new("t3-sha-bad", bad_sha_cfg)),
@@ -347,11 +349,24 @@ async fn t3_protocol_mismatch_and_sha256_pinning_fail_closed() {
         .downcast_ref::<ErrorPayload>()
         .expect("ErrorPayload");
     assert_eq!(sha_payload.certainty, "not_executed");
+    {
+        let rec = bad_traces.lock().unwrap();
+        let entry = rec
+            .iter()
+            .find(|r| r.name.as_ref() == "t3sha@1.echo")
+            .expect("t3sha@1.echo trace");
+        assert!(
+            entry.variant_sha256.is_none(),
+            "failed SHA-256 admission must not attribute trace to unverified hash: {entry:?}"
+        );
+    }
     app2.close().await;
 
     let mut good_sha_spec = base_spec(vec![]);
-    good_sha_spec.expected_sha256 = Some(real_sha);
+    good_sha_spec.expected_sha256 = Some(real_sha.clone());
     let app3 = App::new();
+    let good_traces = Arc::new(Mutex::new(Vec::new()));
+    assert!(app3.set_trace_sink(Arc::new(TraceCollector(Arc::clone(&good_traces)))));
     let good_sha_cfg =
         ProcessServiceConfig::new("t3shaok", 1, good_sha_spec).with_methods(["echo"]);
     app3.plugin(
@@ -366,6 +381,14 @@ async fn t3_protocol_mismatch_and_sha256_pinning_fail_closed() {
         .await
         .expect("good sha256 echo");
     assert_eq!(ok["args"]["ok"], 1);
+    {
+        let rec = good_traces.lock().unwrap();
+        let entry = rec
+            .iter()
+            .find(|r| r.name.as_ref() == "t3shaok@1.echo")
+            .expect("t3shaok@1.echo trace");
+        assert_eq!(entry.variant_sha256.as_deref(), Some(real_sha.as_str()));
+    }
     app3.close().await;
 }
 

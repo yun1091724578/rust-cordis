@@ -19,7 +19,7 @@ async fn t3_rsi_closed_loop_gate_canary_rollback_and_promote() {
     assert_eq!(report.baseline_eval.total, 8);
     assert_eq!(report.baseline_eval.passed, 7);
 
-    assert_eq!(report.decisions.len(), 3, "{report:?}");
+    assert_eq!(report.decisions.len(), 4, "{report:?}");
 
     let mut distinct_shas = HashSet::new();
     distinct_shas.insert(report.baseline_sha256.clone());
@@ -29,8 +29,8 @@ async fn t3_rsi_closed_loop_gate_canary_rollback_and_promote() {
     }
     assert_eq!(
         distinct_shas.len(),
-        4,
-        "all 4 variants must have distinct SHA-256"
+        5,
+        "all 5 variants must have distinct SHA-256"
     );
 
     // 1. Candidate 1: rejected at MethodIoSchema staging gate
@@ -39,7 +39,7 @@ async fn t3_rsi_closed_loop_gate_canary_rollback_and_promote() {
     assert!(d0.staging_eval.schema_errors > 0, "{d0:?}");
     assert!(d0.canary_attribution.is_empty(), "{d0:?}");
 
-    // 2. Candidate 2: passed staging, rolled back during canary via variant_sha256 attribution
+    // 2. Candidate 2: passed staging, rolled back during canary via variant_sha256 error attribution
     let d1 = &report.decisions[1];
     assert_eq!(d1.decision, DecisionKind::Rollback);
     assert_eq!(d1.staging_eval.passed, 8);
@@ -48,17 +48,36 @@ async fn t3_rsi_closed_loop_gate_canary_rollback_and_promote() {
     assert!(reg_stats.err_calls > 0, "{reg_stats:?}");
     assert_eq!(v1_canary_stats.err_calls, 0, "{v1_canary_stats:?}");
 
-    // 3. Candidate 3: passed staging (8/8 > 7/8), clean canary, promoted + drained v1
+    // 3. Candidate 3: passed staging & canary error_rate == 0.0, caught by Shadow Semantic Diff
     let d2 = &report.decisions[2];
-    assert_eq!(d2.decision, DecisionKind::Promote);
+    assert_eq!(d2.decision, DecisionKind::Rollback);
     assert_eq!(d2.staging_eval.passed, 8);
-    let v3_stats = &d2.canary_attribution[&d2.variant_sha256];
+    let silent_stats = &d2.canary_attribution[&d2.variant_sha256];
+    assert_eq!(silent_stats.err_calls, 0, "{silent_stats:?}");
+    let silent_shadow = d2.shadow_diff.as_ref().expect("shadow_diff present");
+    assert!(
+        silent_shadow.semantic_regressions > 0,
+        "expected shadow diff to catch silent semantic regressions: {silent_shadow:?}"
+    );
+
+    // 4. Candidate 4: passed staging (8/8 > 7/8), pre-warmed canary (p95_us < 50ms), clean shadow diff -> promoted
+    let d3 = &report.decisions[3];
+    assert_eq!(d3.decision, DecisionKind::Promote);
+    assert_eq!(d3.staging_eval.passed, 8);
+    let v3_stats = &d3.canary_attribution[&d3.variant_sha256];
     assert!(v3_stats.total_calls >= 3, "{v3_stats:?}");
     assert_eq!(v3_stats.err_calls, 0, "{v3_stats:?}");
+    assert!(
+        v3_stats.p95_us < 50_000,
+        "eager_start pre-warmed canary p95_us should avoid 700ms+ cold-start distortion: {v3_stats:?}"
+    );
+    let v3_shadow = d3.shadow_diff.as_ref().expect("shadow_diff present");
+    assert_eq!(v3_shadow.semantic_regressions, 0, "{v3_shadow:?}");
+    assert!(v3_shadow.valid_improvements > 0, "{v3_shadow:?}");
 
-    // 4. Post-promote: 100% traffic on v3-improved with 0 errors
+    // 5. Post-promote: 100% traffic on v3-improved with 0 errors
     assert_eq!(report.active_version, "v3-improved");
-    assert_eq!(report.active_sha256, d2.variant_sha256);
+    assert_eq!(report.active_sha256, d3.variant_sha256);
     assert_eq!(report.post_promote_attribution.len(), 1);
     let post = &report.post_promote_attribution[&report.active_sha256];
     assert_eq!(post.total_calls, 8);
