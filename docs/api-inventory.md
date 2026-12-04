@@ -112,6 +112,8 @@
 | `enter_correlation` | fn | `crates/core/src/trace.rs` |
 | `scope_correlation` | fn | `crates/core/src/trace.rs` |
 | `TraceRecord` | struct | `crates/core/src/trace.rs` |
+| `TraceRecord::new` | fn | `crates/core/src/trace.rs` |
+| `TraceRecord::with_variant_sha256` | fn | `crates/core/src/trace.rs` |
 | `Outcome` | enum | `crates/core/src/trace.rs` |
 | `TraceSink` | trait | `crates/core/src/trace.rs` |
 | `Context` | struct | `crates/core/src/context.rs` |
@@ -121,6 +123,8 @@
 | `Context::spawn_scoped` | fn | `crates/core/src/context.rs` |
 | `CallOptions` | struct | `crates/core/src/context.rs` |
 | `CallContext` | struct | `crates/core/src/context.rs` |
+| `CallContext::record_variant_sha256` | fn | `crates/core/src/context.rs` |
+| `CallContext::variant_sha256` | fn | `crates/core/src/context.rs` |
 | `Context::call_iface_with` | fn | `crates/core/src/context.rs` |
 | `Context::call_iface_stream_with` | fn | `crates/core/src/context.rs` |
 | `Ctx` | type alias | `crates/core/src/context.rs` |
@@ -146,6 +150,7 @@
 | `FiberState` | enum | `crates/core/src/fiber.rs` |
 | `Plugin` | trait | `crates/core/src/store.rs` |
 | `ExternService` | trait | `crates/core/src/dyn_value.rs` |
+| `ExternService::variant_sha256` | fn | `crates/core/src/dyn_value.rs` |
 | `ExternValue` | struct | `crates/core/src/dyn_value.rs` |
 | `IfaceRef` | struct | `crates/core/src/dyn_value.rs` |
 | `ResolveError` | enum | `crates/core/src/store.rs` |

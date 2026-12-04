@@ -65,7 +65,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "cordis-cli"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "rust-cordis-core",
  "rust-cordis-host",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "cordis-components"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "rust-cordis-core",
  "rust-cordis-sdk",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "demo"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "rust-cordis-abi",
  "rust-cordis-core",
@@ -145,7 +145,7 @@ checksum = "1033caf0b349c518623b5396bfb2cf0bddf44f0306d543a250e5743297aafd10"
 
 [[package]]
 name = "harness-spike"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "cordis-cli",
  "cordis-components",
@@ -251,7 +251,7 @@ checksum = "c505b3e17ed6b70a7ed2e67fbb2c560ee327353556120d6e72f5232b6880d536"
 
 [[package]]
 name = "modular-service-host"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "rust-cordis-core",
  "rust-cordis-process",
@@ -316,7 +316,7 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "plugin-greeting"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "rust-cordis-abi",
  "serde_json",
@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-harness-tool"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "rust-cordis-abi",
  "serde_json",
@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-hello"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "rust-cordis-abi",
  "serde_json",
@@ -385,7 +385,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rsi-pipeline"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "rust-cordis-abi",
  "serde_json",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "rsi-solver"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "rust-cordis-abi",
  "serde_json",
@@ -401,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "rsi-substrate"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "cordis-cli",
  "rust-cordis-abi",
@@ -415,14 +415,14 @@ dependencies = [
 
 [[package]]
 name = "rust-cordis-abi"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "rust-cordis-core"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "loom",
  "rust-cordis-abi",
@@ -432,7 +432,7 @@ dependencies = [
 
 [[package]]
 name = "rust-cordis-host"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "dhat",
  "rust-cordis-abi",
@@ -447,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "rust-cordis-macros"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -457,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "rust-cordis-process"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "rust-cordis-core",
  "serde",
@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "rust-cordis-sdk"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "rust-cordis-abi",
  "rust-cordis-core",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "rust-cordis-abi",
  "serde_json",

@@ -211,6 +211,18 @@ const PUBLIC_ITEMS: &[PublicItem] = &[
         marker: "pub struct TraceRecord",
     },
     PublicItem {
+        item: "TraceRecord::new",
+        kind: "fn",
+        source: "crates/core/src/trace.rs",
+        marker: "pub fn new(\n        ts_ms: u64,",
+    },
+    PublicItem {
+        item: "TraceRecord::with_variant_sha256",
+        kind: "fn",
+        source: "crates/core/src/trace.rs",
+        marker: "pub fn with_variant_sha256(",
+    },
+    PublicItem {
         item: "Outcome",
         kind: "enum",
         source: "crates/core/src/trace.rs",
@@ -263,6 +275,18 @@ const PUBLIC_ITEMS: &[PublicItem] = &[
         kind: "struct",
         source: "crates/core/src/context.rs",
         marker: "pub struct CallContext",
+    },
+    PublicItem {
+        item: "CallContext::record_variant_sha256",
+        kind: "fn",
+        source: "crates/core/src/context.rs",
+        marker: "pub fn record_variant_sha256(",
+    },
+    PublicItem {
+        item: "CallContext::variant_sha256",
+        kind: "fn",
+        source: "crates/core/src/context.rs",
+        marker: "pub fn variant_sha256(",
     },
     PublicItem {
         item: "Context::call_iface_with",
@@ -413,6 +437,12 @@ const PUBLIC_ITEMS: &[PublicItem] = &[
         kind: "trait",
         source: "crates/core/src/dyn_value.rs",
         marker: "pub trait ExternService",
+    },
+    PublicItem {
+        item: "ExternService::variant_sha256",
+        kind: "fn",
+        source: "crates/core/src/dyn_value.rs",
+        marker: "fn variant_sha256(",
     },
     PublicItem {
         item: "ExternValue",
@@ -1871,7 +1901,7 @@ pub struct Q {
             42,
             "ABI 字段总数漂移"
         );
-        assert_eq!(PUBLIC_ITEMS.len(), 199, "受控公开入口数量漂移");
+        assert_eq!(PUBLIC_ITEMS.len(), 204, "受控公开入口数量漂移");
         assert_eq!(PAYLOADS.len(), 35, "载荷清单数量漂移");
     }
 

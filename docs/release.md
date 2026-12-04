@@ -13,6 +13,9 @@
 
 ## 版本摘要
 
+- **`0.2.0`**（待发布）：
+  - **破坏性变更**：`TraceRecord` 标记为 `#[non_exhaustive]` 并新增 `pub variant_sha256: Option<Arc<str>>`、`TraceRecord::new` 与 `TraceRecord::with_variant_sha256`。
+  - **跨载体归因与架构加固**：新增无锁 per-call `CallContext::{record_variant_sha256, variant_sha256}` 与 `ExternService::variant_sha256`，实现 T2 cdylib 与 T3 worker 每次调用的精确 `variant_sha256` 追踪归因；`rust-cordis-process` 拆分为 `default = ["host"]` 与零 Tokio 纯 `std` `worker` SDK；统一工作进程二进制规范化解析消除 check-vs-use 分裂；拆分 `SendFrameError::{Overloaded, Broken}` 隔离背压与断管；锁内原子排队 `reconfigure` / `update_config_paths`；`MethodIoSchema` 门禁对未支持 JSON Schema 关键字 fail-closed 拒绝；`xtask arch` 强化为严格下层依赖 DAG 守卫；新增 `examples/modular-service-host` 与 `examples/rsi-substrate` 阶段 4 T3 闭环。
 - **`0.1.11`**（tag `v0.1.11`）：新增独立 T3 进程外监管载体 `rust-cordis-process`（基于 `rust-cordis-core` 零核心/ABI 改动：`cordis-process/1` NDJSON stdio、Job Object / 进程组树杀与凭据过滤、心跳/退避/熔断、可选零依赖 IO JSON Schema 门禁与 Rust/Python 示例 worker）。
 - **`0.1.10`**（tag `v0.1.10`）：非破坏增量与修复——`#[cordis::service]` 支持 `CallContext`（含 `#[ctx]` 别名）、`#[stream]` + `StreamSink`（含 `#[sink]` 别名）、`trace_native_calls` 与 `stream_window`；修复无 `TraceSink` 时 T2 Pending 续延丢失 `correlation_id`；拆分 `abi`/`host` 模块边界并新增确定性 fuzz 测试与 CI `cargo-semver-checks` 硬门禁；清理过时文档与悬空 ADR 引用。
 - **`0.1.9`**（tag `v0.1.9`，详见 [ADR 0013](adr/0013-declarative-capabilities-unified-errors-and-call-cancellation.md)）：三平面底座升级——声明式 `optional_inject` 与挂载后硬封闭（`OP_CAPABILITIES`）、`rust-cordis-abi` 纯数据 `ErrorPayload` 子集与单一 `TypeId` 统一错误、正交调用控制面 `CallContext` / `CallOptions` 与跨载体协作取消（`OP_CANCEL`）；`PluginDesc` / `HostApi` 二进制布局保持 100% 冻结。
