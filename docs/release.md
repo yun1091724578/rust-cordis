@@ -13,7 +13,7 @@
 
 ## 版本摘要
 
-- **`0.2.2`**（待发布）：
+- **`0.2.2`**（tag `v0.2.2`）：
   - **拦截器逆序解退与统一 Span 追踪**：`rust-cordis-core` 仅对实际进入的 `before_call` 拦截器执行逆序 `after_call` 解退，无 `TraceSink` 场景与 `spawn_native_task` 失败分支均保留完整 Span 树与 `LifecycleUnavailable` trace 归因。
   - **T3 流控信用合并与背压健壮性**：`rust-cordis-process` 新增 `O(1)` 合并的 `FrameWriter::send_stream_credit` 与统一取消/信用清理（`excise_unsent_request_and_clear_credits`）、`call_stream` 信用发送失败无损排空，以及 `worker.rs` 超大错误响应降级。
   - **Schema SSOT、Volatile 路径对等与架构守卫加固**：`validate_json_schema` 统一前置调用 `validate_json_schema_definition`（对未访问子 schema fail-closed，同时保留 nullable/可选属性合法定义），`WorkerSupervisor::update_config_paths` 统一复用 `cordis_core::validate_volatile_paths` 并支持嵌套点路径原子更新，`DefaultProcessLauncher::supported_capabilities` 与启动前后能力合并保持对称，`xtask arch` 扩展支持 `[target.<cfg>.dependencies]`、子表与 dotted key 守卫。
