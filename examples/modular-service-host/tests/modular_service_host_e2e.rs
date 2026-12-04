@@ -45,6 +45,7 @@ fn find_worker_bin() -> PathBuf {
 #[tokio::test]
 async fn modular_service_host_t1_t3_volatile_correlation_schema_and_recovery() {
     let worker_bin = find_worker_bin();
+    let expected_worker_sha = cordis_process::sha256_file_hex(&worker_bin).expect("hash worker");
     let app = App::new();
     let traces = Arc::new(Mutex::new(Vec::new()));
     assert!(app.set_trace_sink(Arc::new(TraceCollector(Arc::clone(&traces)))));
@@ -102,7 +103,15 @@ async fn modular_service_host_t1_t3_volatile_correlation_schema_and_recovery() {
         assert!(
             rec.iter().any(|t| t.name.as_ref() == "gateway@1.handle"
                 && matches!(t.outcome, Outcome::Ok)
-                && t.callee_uid > 0),
+                && t.callee_uid > 0
+                && t.variant_sha256.is_none()),
+            "{rec:?}"
+        );
+        assert!(
+            rec.iter().any(|t| t.name.as_ref() == "compute@1.transform"
+                && t.correlation_id.as_deref() == Some("corr-42")
+                && matches!(t.outcome, Outcome::Ok)
+                && t.variant_sha256.as_deref() == Some(expected_worker_sha.as_str())),
             "{rec:?}"
         );
     }

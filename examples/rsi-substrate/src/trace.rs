@@ -30,6 +30,9 @@ fn record_to_json(record: &TraceRecord) -> Value {
     if let Some(correlation_id) = record.correlation_id.as_deref() {
         row["correlation_id"] = json!(correlation_id);
     }
+    if let Some(variant_sha256) = record.variant_sha256.as_deref() {
+        row["variant_sha256"] = json!(variant_sha256);
+    }
     if let (Some(row), Value::Object(outcome)) = (row.as_object_mut(), outcome) {
         row.extend(outcome);
     }

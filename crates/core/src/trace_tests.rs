@@ -147,6 +147,7 @@ fn trace_sink_panic_is_contained() {
         callee_uid: 0,
         callee_plugin: Box::from("x"),
         correlation_id: None,
+        variant_sha256: None,
         elapsed: std::time::Duration::from_millis(1),
         outcome: Outcome::Ok,
     });
@@ -293,5 +294,96 @@ async fn call_iface_stream_propagates_correlation_id_sync_and_async() {
         seen_async.lock().unwrap().as_deref(),
         Some("sess-stream-014")
     );
+    app.close().await;
+}
+
+#[tokio::test]
+async fn extern_service_variant_sha256_propagates_to_call_and_stream_traces() {
+    const TEST_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    struct VariantService;
+
+    impl crate::ExternService for VariantService {
+        fn service(&self) -> &str {
+            "variant@1"
+        }
+
+        fn version(&self) -> u32 {
+            1
+        }
+
+        fn methods(&self) -> Vec<String> {
+            vec!["ping".to_string(), "stream".to_string()]
+        }
+
+        fn has_method(&self, method: &str) -> bool {
+            method == "ping" || method == "stream"
+        }
+
+        fn trace_native_calls(&self) -> bool {
+            true
+        }
+
+        fn variant_sha256(&self) -> Option<Arc<str>> {
+            Some(Arc::from(TEST_SHA))
+        }
+
+        fn call(
+            &self,
+            _ctx: crate::CallContext,
+            _method: String,
+            _args: Config,
+        ) -> BoxFuture<Result<Config>> {
+            Box::pin(async { Ok(serde_json::json!({"ok": true})) })
+        }
+
+        fn call_stream(
+            &self,
+            _ctx: crate::CallContext,
+            _method: String,
+            _args: Config,
+            sink: crate::StreamSink,
+        ) -> BoxFuture<Result<()>> {
+            Box::pin(async move {
+                let _ = sink.send(serde_json::json!({"chunk": 1})).await;
+                sink.close();
+                Ok(())
+            })
+        }
+    }
+
+    let app = App::new();
+    let records = collect(&app);
+    app.root
+        .provide_iface("variant@1", Arc::new(VariantService))
+        .expect("provide");
+
+    let reply = app
+        .root
+        .with_correlation("corr-variant")
+        .call_iface("variant@1", 1, "ping", Config::Null)
+        .await
+        .expect("call_iface");
+    assert_eq!(reply, serde_json::json!({"ok": true}));
+
+    let mut stream = app
+        .root
+        .with_correlation("corr-variant")
+        .call_iface_stream("variant@1", 1, "stream", Config::Null)
+        .expect("call_iface_stream");
+    let chunk = stream.next().await.expect("ok").expect("chunk");
+    assert_eq!(chunk, serde_json::json!({"chunk": 1}));
+    assert!(stream.next().await.expect("ok").is_none());
+
+    {
+        let records = records.lock().unwrap();
+        assert_eq!(records.len(), 2, "expected 2 trace records: {records:?}");
+        for record in records.iter() {
+            assert_eq!(record.variant_sha256.as_deref(), Some(TEST_SHA));
+            assert_eq!(record.correlation_id.as_deref(), Some("corr-variant"));
+            assert_eq!(record.outcome, Outcome::Ok);
+        }
+    }
+
     app.close().await;
 }

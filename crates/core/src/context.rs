@@ -1039,6 +1039,7 @@ impl Context {
                 return Err(pre_dispatch_cancel_error(&trace_service, &trace_method));
             }
             let record_native = traced && iface.trace_native_calls();
+            let variant_sha256 = record_native.then(|| iface.variant_sha256()).flatten();
             let result = iface.call(call_ctx, trace_method.clone(), args).await;
             if record_native {
                 let corr = check_correlation.or_else(crate::trace::current_correlation_id);
@@ -1060,6 +1061,7 @@ impl Context {
                     callee_uid,
                     callee_plugin: callee_plugin.into_boxed_str(),
                     correlation_id: corr,
+                    variant_sha256,
                     elapsed: started.elapsed(),
                     outcome,
                 });
@@ -1228,6 +1230,7 @@ impl Context {
             cancel_slot: cancel_slot.clone(),
         };
         let record_native = traced && iface.trace_native_calls();
+        let variant_sha256 = record_native.then(|| iface.variant_sha256()).flatten();
         let (callee_uid, callee_plugin) = callee_owner.unwrap_or_else(|| (0, service.to_string()));
         let trace_name = format!("{service}.{method}");
         let (sink, mut stream) = crate::StreamSink::new(iface.stream_window());
@@ -1266,6 +1269,7 @@ impl Context {
                         callee_uid,
                         callee_plugin: callee_plugin.into_boxed_str(),
                         correlation_id,
+                        variant_sha256,
                         elapsed: started.elapsed(),
                         outcome,
                     });
@@ -1286,6 +1290,7 @@ impl Context {
                         callee_uid,
                         callee_plugin: callee_plugin.into_boxed_str(),
                         correlation_id,
+                        variant_sha256,
                         elapsed: started.elapsed(),
                         outcome: crate::trace::Outcome::Err(code.into_owned().into_boxed_str()),
                     });
@@ -1309,6 +1314,7 @@ impl Context {
                             callee_uid,
                             callee_plugin: callee_plugin.into_boxed_str(),
                             correlation_id,
+                            variant_sha256,
                             elapsed: started.elapsed(),
                             outcome: crate::trace::Outcome::Err(err.code().into()),
                         });
@@ -1326,6 +1332,7 @@ impl Context {
                     callee_uid: u64,
                     callee_plugin: String,
                     correlation_id: Option<Arc<str>>,
+                    variant_sha256: Option<Arc<str>>,
                     started: std::time::Instant,
                 }
                 let trace_ctx = if record_native {
@@ -1336,6 +1343,7 @@ impl Context {
                         callee_uid,
                         callee_plugin: callee_plugin.clone(),
                         correlation_id: correlation_id.clone(),
+                        variant_sha256: variant_sha256.clone(),
                         started,
                     })
                 } else {
@@ -1363,6 +1371,7 @@ impl Context {
                                     callee_uid: ctx.callee_uid,
                                     callee_plugin: ctx.callee_plugin.into_boxed_str(),
                                     correlation_id: ctx.correlation_id,
+                                    variant_sha256: ctx.variant_sha256,
                                     elapsed: ctx.started.elapsed(),
                                     outcome,
                                 });
@@ -1448,6 +1457,7 @@ impl Context {
                             callee_uid,
                             callee_plugin: callee_plugin.into_boxed_str(),
                             correlation_id,
+                            variant_sha256,
                             elapsed: started.elapsed(),
                             outcome: crate::trace::Outcome::Err(stream_err.code().into()),
                         });

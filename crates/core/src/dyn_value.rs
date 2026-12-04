@@ -169,6 +169,13 @@ pub trait ExternService: Send + Sync + 'static {
     fn trace_native_calls(&self) -> bool {
         false
     }
+    /// 实现方变体的内容哈希或版本指纹（如 T3 worker 二进制或自定义实现变体的 SHA-256）。
+    ///
+    /// 开启 [`ExternService::trace_native_calls`] 时由内核写入 [`crate::TraceRecord::variant_sha256`]，
+    /// 用于多版本金丝雀归因与回归分析；缺省返回 `None`。
+    fn variant_sha256(&self) -> Option<Arc<str>> {
+        None
+    }
     /// 调用一个方法。
     ///
     /// `ctx` 是本次调用的正交控制面上下文（[`crate::CallContext`]），收敛了：

@@ -151,11 +151,14 @@ async fn t3_echo_correlation_caller_trace_and_volatile_reconfigure() {
     assert_eq!(out2["config"]["mode"], "v2");
 
     {
+        let expected_sha = sha256_file_hex(&echo_worker_bin()).expect("hash echo_worker");
         let recorded = traces.lock().unwrap();
         assert!(
-            recorded
-                .iter()
-                .any(|r| r.name.as_ref() == "t3echo@1.echo" && matches!(r.outcome, Outcome::Ok)),
+            recorded.iter().any(|r| {
+                r.name.as_ref() == "t3echo@1.echo"
+                    && matches!(r.outcome, Outcome::Ok)
+                    && r.variant_sha256.as_deref() == Some(expected_sha.as_str())
+            }),
             "{recorded:?}"
         );
     }

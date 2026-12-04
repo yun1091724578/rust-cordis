@@ -22,6 +22,7 @@ pub enum Outcome {
 }
 
 /// 一条逐跳记录。
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct TraceRecord {
     /// 完成时刻（Unix 毫秒）。
@@ -41,8 +42,47 @@ pub struct TraceRecord {
     pub callee_plugin: Box<str>,
     /// 关联标识（如多会话并发下的 `session_id` / `run_id`，ADR 0009 §2.2）；未绑定时为 `None`。
     pub correlation_id: Option<Arc<str>>,
+    /// 实现方变体的内容哈希或版本指纹（如 T2 动态库 / T3 worker 二进制的 64 位 SHA-256，或 T1 自定义指纹）；未提供时为 `None`。
+    pub variant_sha256: Option<Arc<str>>,
     pub elapsed: Duration,
     pub outcome: Outcome,
+}
+
+impl TraceRecord {
+    /// 构造一条逐跳记录（`variant_sha256` 默认为 `None`，可通过 [`Self::with_variant_sha256`] 附加）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        ts_ms: u64,
+        name: impl Into<Box<str>>,
+        call_id: u64,
+        parent_call_id: u64,
+        caller_uid: u64,
+        callee_uid: u64,
+        callee_plugin: impl Into<Box<str>>,
+        correlation_id: Option<Arc<str>>,
+        elapsed: Duration,
+        outcome: Outcome,
+    ) -> Self {
+        Self {
+            ts_ms,
+            name: name.into(),
+            call_id,
+            parent_call_id,
+            caller_uid,
+            callee_uid,
+            callee_plugin: callee_plugin.into(),
+            correlation_id,
+            variant_sha256: None,
+            elapsed,
+            outcome,
+        }
+    }
+
+    /// 附加实现方变体的内容哈希或版本指纹。
+    pub fn with_variant_sha256(mut self, variant_sha256: Option<Arc<str>>) -> Self {
+        self.variant_sha256 = variant_sha256;
+        self
+    }
 }
 
 /// 记录出口。实现必须同步、不阻塞调用线程、不重入宿主；内部可以用短锁保护
@@ -204,6 +244,7 @@ pub(crate) fn failed(
         callee_uid: 0,
         callee_plugin: service.to_string().into_boxed_str(),
         correlation_id,
+        variant_sha256: None,
         elapsed: started.elapsed(),
         outcome: Outcome::Err(code.into()),
     }

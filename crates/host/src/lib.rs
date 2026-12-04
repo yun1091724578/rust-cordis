@@ -127,6 +127,8 @@ struct Instance {
     call: CallFn,
     /// 插件在 `PluginDesc.error_format` 里声明的结构化错误能力（0 = 纯文本）。
     error_format: u32,
+    /// 动态库产物的 SHA-256 摘要（通过 `LoadedPlugin` 装载时填充，供 `TraceRecord::variant_sha256` 归因）。
+    variant_sha256: Option<Arc<str>>,
     /// 在飞派发的记录表（M2/M2b/M2c）：`dispatch_id → DispatchRecord`。
     ///
     /// 键是**每次派发的 id**（不是注册时的回调 id，G17）——同一 handler 的
@@ -474,11 +476,22 @@ fn instances() -> &'static RwLock<Slab> {
 ///
 /// 计数与插入必须原子：先数后插会在并发 apply 下越过 `maxInstancesPerApp`。
 /// 返回 `Err` 时没有登记任何实例，调用方（`apply_via`）把它转成插件装载错误。
+#[cfg(test)]
 fn register_instance_with_keepalive(
     ctx: Ctx,
     call: CallFn,
     keepalive: Option<Arc<dyn Any + Send + Sync>>,
     error_format: u32,
+) -> std::result::Result<u64, String> {
+    register_instance_with_variant(ctx, call, keepalive, error_format, None)
+}
+
+fn register_instance_with_variant(
+    ctx: Ctx,
+    call: CallFn,
+    keepalive: Option<Arc<dyn Any + Send + Sync>>,
+    error_format: u32,
+    variant_sha256: Option<Arc<str>>,
 ) -> std::result::Result<u64, String> {
     let dispatch_policy = dispatch_policy_for_ctx(&ctx);
     let host_limits = host_limits_for_ctx(&ctx);
@@ -504,6 +517,7 @@ fn register_instance_with_keepalive(
         ctx,
         call,
         error_format,
+        variant_sha256,
         dispatches: Arc::new(Mutex::new(HashMap::new())),
         keepalive: weak,
         closed: Arc::new(AtomicBool::new(false)),
@@ -1836,18 +1850,21 @@ impl PendingContinuation {
             if !traced {
                 return;
             }
-            instance.ctx.store.record_trace(cordis_core::TraceRecord {
-                ts_ms: now_ms(),
-                name: name.clone(),
-                call_id: dispatch_id,
-                parent_call_id: trace_parent.unwrap_or(0),
-                caller_uid,
-                callee_uid: callee.0,
-                callee_plugin: callee.1.clone(),
-                correlation_id: correlation_id.clone(),
-                elapsed: started.elapsed(),
-                outcome,
-            });
+            instance.ctx.store.record_trace(
+                cordis_core::TraceRecord::new(
+                    now_ms(),
+                    name.clone(),
+                    dispatch_id,
+                    trace_parent.unwrap_or(0),
+                    caller_uid,
+                    callee.0,
+                    callee.1.clone(),
+                    correlation_id.clone(),
+                    started.elapsed(),
+                    outcome,
+                )
+                .with_variant_sha256(instance.variant_sha256.clone()),
+            );
         };
         match outcome {
             SettleOutcome::Settled(Ok(Ok(value))) => {
@@ -2013,18 +2030,21 @@ unsafe fn call_inbound(
         if !traced {
             return;
         }
-        instance.ctx.store.record_trace(cordis_core::TraceRecord {
-            ts_ms: now_ms(),
-            name: name.clone(),
-            call_id: dispatch_id,
-            parent_call_id: trace_parent.unwrap_or(0),
-            caller_uid,
-            callee_uid: callee.0,
-            callee_plugin: callee.1.clone(),
-            correlation_id: correlation_id.clone(),
-            elapsed: started.elapsed(),
-            outcome,
-        });
+        instance.ctx.store.record_trace(
+            cordis_core::TraceRecord::new(
+                now_ms(),
+                name.clone(),
+                dispatch_id,
+                trace_parent.unwrap_or(0),
+                caller_uid,
+                callee.0,
+                callee.1.clone(),
+                correlation_id.clone(),
+                started.elapsed(),
+                outcome,
+            )
+            .with_variant_sha256(instance.variant_sha256.clone()),
+        );
     };
     match status {
         STATUS_OK => {
@@ -2134,18 +2154,18 @@ struct IfaceTrace {
 
 impl IfaceTrace {
     fn record(&self, code: &str) {
-        self.store.record_trace(cordis_core::TraceRecord {
-            ts_ms: now_ms(),
-            name: self.name.clone().into_boxed_str(),
-            call_id: 0,
-            parent_call_id: self.parent_call_id,
-            caller_uid: self.caller_uid,
-            callee_uid: 0,
-            callee_plugin: self.callee_plugin.clone().into_boxed_str(),
-            correlation_id: self.correlation_id.clone(),
-            elapsed: self.started.elapsed(),
-            outcome: cordis_core::Outcome::Err(code.into()),
-        });
+        self.store.record_trace(cordis_core::TraceRecord::new(
+            now_ms(),
+            self.name.clone(),
+            0,
+            self.parent_call_id,
+            self.caller_uid,
+            0,
+            self.callee_plugin.clone(),
+            self.correlation_id.clone(),
+            self.started.elapsed(),
+            cordis_core::Outcome::Err(code.into()),
+        ));
     }
 }
 
@@ -2580,6 +2600,8 @@ pub struct LoadedPlugin {
     schema_error: Option<String>,
     /// ADR 0004 尾追加：插件声明的结构化错误能力（0 = 纯文本）。
     error_format: u32,
+    /// 动态库产物的 SHA-256 摘要（用于 `TraceRecord::variant_sha256` 归因）。
+    variant_sha256: Option<Arc<str>>,
 }
 
 // 动态库句柄与描述表在插件的整个生命周期内有效；`call` 是函数指针。
@@ -2619,7 +2641,17 @@ impl LoadedPlugin {
     pub(crate) fn open_classified(
         path: impl AsRef<Path>,
     ) -> std::result::Result<LoadedPlugin, crate::source::ClassifiedVerifyError> {
+        Self::open_classified_with_hash(path, None)
+    }
+
+    fn open_classified_with_hash(
+        path: impl AsRef<Path>,
+        known_sha256: Option<String>,
+    ) -> std::result::Result<LoadedPlugin, crate::source::ClassifiedVerifyError> {
         let path = path.as_ref().to_path_buf();
+        let variant_sha256 = known_sha256
+            .or_else(|| crate::source::sha256_file(&path).ok())
+            .map(|h| Arc::<str>::from(h.as_str()));
         let library =
             dylib::DynLib::open(&path).map_err(|err| crate::source::ClassifiedVerifyError {
                 category: FailureCategory::RuntimeUnavailable,
@@ -2701,6 +2733,7 @@ impl LoadedPlugin {
             schema,
             schema_error,
             error_format,
+            variant_sha256,
         })
     }
 
@@ -2752,11 +2785,11 @@ impl LoadedPlugin {
             )
             .into());
         }
-        let mut plugin = match Self::open(&staged) {
+        let mut plugin = match Self::open_classified_with_hash(&staged, Some(staged_hash)) {
             Ok(plugin) => plugin,
             Err(err) => {
                 discard_staged();
-                return Err(err);
+                return Err(err.message.into());
             }
         };
         if plugin.name != verified.manifest.id {
@@ -2849,7 +2882,7 @@ impl LoadedPlugin {
                 ),
             });
         }
-        let mut plugin = match Self::open_classified(&staged_abs) {
+        let mut plugin = match Self::open_classified_with_hash(&staged_abs, Some(staged_hash)) {
             Ok(plugin) => plugin,
             Err(error) => {
                 discard_staged();
@@ -2962,13 +2995,14 @@ impl Plugin for LoadedPlugin {
         // owner 由实例表槽位持有到注销，在飞调用与超时后台收尾持有 lease，最后 drop 在表锁之外
         // （那一下才先 `FreeLibrary`、再删暂存副本）。
         let keepalive: Arc<dyn Any + Send + Sync> = self.library.clone();
-        apply_via_with_keepalive_and_format(
+        apply_via_with_variant(
             self.call,
             ctx,
             config,
             self.name.as_str(),
             Some(keepalive),
             self.error_format,
+            self.variant_sha256.clone(),
         )
     }
 
@@ -3587,11 +3621,29 @@ fn apply_via_with_keepalive_and_format(
     keepalive: Option<Arc<dyn Any + Send + Sync>>,
     error_format: u32,
 ) -> BoxFuture<Result<()>> {
+    apply_via_with_variant(call, ctx, config, name, keepalive, error_format, None)
+}
+
+fn apply_via_with_variant(
+    call: CallFn,
+    ctx: Ctx,
+    config: Config,
+    name: &str,
+    keepalive: Option<Arc<dyn Any + Send + Sync>>,
+    error_format: u32,
+    variant_sha256: Option<Arc<str>>,
+) -> BoxFuture<Result<()>> {
     let name = name.to_string();
     Box::pin(async move {
         // 容量准入失败 = 插件装载失败；此时还没有登记实例、也没有 effect 需要清理。
-        let handle = register_instance_with_keepalive(ctx.clone(), call, keepalive, error_format)
-            .map_err(|err| format!("插件 {name} 装载失败: {err}"))?;
+        let handle = register_instance_with_variant(
+            ctx.clone(),
+            call,
+            keepalive,
+            error_format,
+            variant_sha256,
+        )
+        .map_err(|err| format!("插件 {name} 装载失败: {err}"))?;
         let applied = Arc::new(AtomicBool::new(false));
         let applied_flag = applied.clone();
         // 用 `try_effect`：若注册时 fiber 已被并发处置，不能让 `effect` 的 assert

@@ -645,6 +645,7 @@ fn dummy_instance(name: &str) -> Instance {
         handle: 0,
         ctx: app.root.clone(),
         call: fake_call,
+        variant_sha256: None,
         dispatches: Arc::new(Mutex::new(HashMap::new())),
         keepalive: None,
         closed: Arc::new(AtomicBool::new(false)),
