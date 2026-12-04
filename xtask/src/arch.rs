@@ -43,6 +43,7 @@ const CRATE_RULES: &[CrateRule] = &[
             "reqwest",
             "rust-cordis-core",
             "rust-cordis-host",
+            "rust-cordis-process",
             "rust-cordis-sdk",
             "rust-cordis-macros",
             "cordis-components",
@@ -59,6 +60,7 @@ const CRATE_RULES: &[CrateRule] = &[
             "rust-cordis-abi",
             "rust-cordis-core",
             "rust-cordis-host",
+            "rust-cordis-process",
             "rust-cordis-sdk",
             "cordis-components",
             "cordis-cli",
@@ -71,6 +73,7 @@ const CRATE_RULES: &[CrateRule] = &[
         forbidden_deps: &[
             "reqwest",
             "rust-cordis-host",
+            "rust-cordis-process",
             "rust-cordis-sdk",
             "rust-cordis-macros",
             "cordis-components",
@@ -85,6 +88,7 @@ const CRATE_RULES: &[CrateRule] = &[
             "tokio",
             "reqwest",
             "rust-cordis-host",
+            "rust-cordis-process",
             "cordis-components",
             "cordis-cli",
         ],
@@ -95,6 +99,7 @@ const CRATE_RULES: &[CrateRule] = &[
         tier: 2,
         forbidden_deps: &[
             "reqwest",
+            "rust-cordis-process",
             "rust-cordis-sdk",
             "cordis-components",
             "cordis-cli",
@@ -1097,6 +1102,11 @@ fn check_metadata_dag(metadata: &JsonValue, repo_root: &Path, rules: &[CrateRule
                     if target_rule.tier > rule.tier {
                         violations.push(format!(
                             "逆向跨层依赖：{name} (tier {}) 不得依赖 {dep_name} (tier {})",
+                            rule.tier, target_rule.tier
+                        ));
+                    } else if target_rule.tier == rule.tier {
+                        violations.push(format!(
+                            "同层横向依赖：{name} (tier {}) 不得依赖同层 {dep_name} (tier {})",
                             rule.tier, target_rule.tier
                         ));
                     }
@@ -2500,6 +2510,62 @@ version = "0.1.3"
             violations
                 .iter()
                 .any(|v| v.contains("未登记分层") && v.contains("cordis-rogue")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn crate_dag_guard_rejects_same_tier_horizontal_dependencies() {
+        let root = PathBuf::from(r"E:\fake-repo");
+        let manifest = |dir: &str| format!(r"E:\fake-repo\crates\{dir}\Cargo.toml");
+        let bad_metadata = serde_json::json!({
+            "packages": [
+                { "name": "rust-cordis-abi", "manifest_path": manifest("abi"), "dependencies": [] },
+                { "name": "rust-cordis-macros", "manifest_path": manifest("macros"), "dependencies": [] },
+                { "name": "rust-cordis-core", "manifest_path": manifest("core"), "dependencies": [] },
+                {
+                    "name": "rust-cordis-sdk",
+                    "manifest_path": manifest("sdk"),
+                    "dependencies": [
+                        { "name": "rust-cordis-process", "kind": null, "features": [] }
+                    ]
+                },
+                {
+                    "name": "rust-cordis-host",
+                    "manifest_path": manifest("host"),
+                    "dependencies": [
+                        { "name": "rust-cordis-process", "kind": null, "features": [] }
+                    ]
+                },
+                { "name": "rust-cordis-process", "manifest_path": manifest("process"), "dependencies": [] },
+                { "name": "cordis-components", "manifest_path": manifest("components"), "dependencies": [] },
+                {
+                    "name": "cordis-cli",
+                    "manifest_path": manifest("cli"),
+                    "dependencies": [
+                        { "name": "cordis-components", "kind": null, "features": [] }
+                    ]
+                }
+            ]
+        });
+
+        let violations = check_metadata_dag(&bad_metadata, &root, CRATE_RULES);
+        assert!(
+            violations.iter().any(|v| v.contains("同层横向依赖")
+                && v.contains("rust-cordis-host")
+                && v.contains("rust-cordis-process")),
+            "{violations:?}"
+        );
+        assert!(
+            violations.iter().any(|v| v.contains("同层横向依赖")
+                && v.contains("rust-cordis-sdk")
+                && v.contains("rust-cordis-process")),
+            "{violations:?}"
+        );
+        assert!(
+            violations.iter().any(|v| v.contains("同层横向依赖")
+                && v.contains("cordis-cli")
+                && v.contains("cordis-components")),
             "{violations:?}"
         );
     }
