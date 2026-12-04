@@ -943,6 +943,7 @@ impl WorkerSupervisor {
             InFlightKind::Stream,
             caller_cancel.clone(),
         );
+        let mut credit_send_err: Option<SendFrameError> = None;
 
         loop {
             let evt = tokio::select! {
@@ -999,29 +1000,15 @@ impl WorkerSupervisor {
                     };
                     match outcome {
                         PushOutcome::Sent | PushOutcome::Pending => {
-                            // Grant local credit BEFORE sending StreamCredit so a fast worker
-                            // chunk can never race ahead of remaining_credits.
-                            worker.pending.grant_stream_credit(id, 1);
-                            if let Err(send_err) = worker
-                                .writer
-                                .send_frame(&HostToWorker::StreamCredit { id, credits: 1 })
-                            {
-                                let mut root_err = None;
-                                while let Ok(ev) = rx.try_recv() {
-                                    if let StreamEvent::End(Some(e)) = ev {
-                                        root_err = Some(e);
-                                    }
+                            if credit_send_err.is_none() {
+                                // Grant local credit BEFORE sending StreamCredit so a fast worker
+                                // chunk can never race ahead of remaining_credits.
+                                worker.pending.grant_stream_credit(id, 1);
+                                if let Err(send_err) = worker.writer.send_stream_credit(id, 1) {
+                                    // Preserve lossless draining of already-buffered chunks and
+                                    // `StreamEnd(None)` / `StreamEnd(Some(_))` from `rx`.
+                                    credit_send_err = Some(send_err);
                                 }
-                                worker.pending.remove_stream(id);
-                                guard.disarm();
-                                if let Some(e) = root_err {
-                                    return (Err(e), worker_sha);
-                                }
-                                if let SendFrameError::Broken(err) = send_err {
-                                    self.handle_worker_failure_async(&worker, err.clone()).await;
-                                    return (Err(err), worker_sha);
-                                }
-                                return (Err(send_err.into_payload()), worker_sha);
                             }
                         }
                         PushOutcome::Gone => {
@@ -1051,6 +1038,17 @@ impl WorkerSupervisor {
                 }
                 None => {
                     guard.disarm();
+                    if let Some(send_err) = credit_send_err.take() {
+                        match send_err {
+                            SendFrameError::Broken(err) => {
+                                self.handle_worker_failure_async(&worker, err.clone()).await;
+                                return (Err(err), worker_sha);
+                            }
+                            SendFrameError::Overloaded(err) => {
+                                return (Err(err), worker_sha);
+                            }
+                        }
+                    }
                     return (
                         Err(WireErrorPayload::disconnected(
                             &self.spec.error_codes,
@@ -1070,21 +1068,52 @@ impl WorkerSupervisor {
         self.apply_config_update_locked(|_| new_config)
     }
 
-    /// Atomically apply `(path, value)` updates against `SupervisorState::latest_config` and push
-    /// the resulting `Configure` frame if a worker is currently ready.
+    /// Atomically apply `(path, value)` updates against `SupervisorState::latest_config` using
+    /// Cordis dot-path semantics (`split_path`) and push the resulting `Configure` frame if a
+    /// worker is currently ready.
     pub fn update_config_paths(
         &self,
         values: &[(String, Value)],
     ) -> std::result::Result<(), WireErrorPayload> {
+        let raw_paths: Vec<String> = values.iter().map(|(p, _)| p.clone()).collect();
+        if let Err(msg) = cordis_core::validate_volatile_paths(&raw_paths) {
+            return Err(WireErrorPayload::new(
+                "process.invalid_config_path",
+                "protocol",
+                "not_executed",
+                "never",
+                msg,
+            ));
+        }
+        let parsed: Vec<(Vec<String>, &Value)> = values
+            .iter()
+            .map(|(path, val)| (cordis_core::split_path(path), val))
+            .collect();
         self.apply_config_update_locked(|current| {
             let mut next = if current.is_object() {
                 current.clone()
             } else {
                 Value::Object(serde_json::Map::new())
             };
-            if let Some(obj) = next.as_object_mut() {
-                for (path, val) in values {
-                    obj.insert(path.clone(), val.clone());
+            for (segments, val) in &parsed {
+                let mut cursor = &mut next;
+                for seg in &segments[..segments.len() - 1] {
+                    if !cursor.is_object() {
+                        *cursor = Value::Object(serde_json::Map::new());
+                    }
+                    let obj = cursor.as_object_mut().expect("object ensured");
+                    cursor = obj
+                        .entry((*seg).to_string())
+                        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                }
+                if !cursor.is_object() {
+                    *cursor = Value::Object(serde_json::Map::new());
+                }
+                if let Some(obj) = cursor.as_object_mut() {
+                    obj.insert(
+                        (*segments.last().expect("non-empty")).to_string(),
+                        (*val).clone(),
+                    );
                 }
             }
             next
@@ -1333,10 +1362,11 @@ impl WorkerSupervisor {
                 .launcher
                 .as_deref()
                 .unwrap_or(&default_launcher);
-            let mut pre_caps = launcher.supported_capabilities(&spec.sandbox);
-            pre_caps.env_filtered = !spec.inherit_all_env;
-            pre_caps.process_tree_isolated = true;
-            pre_caps.resource_limits_applied = spec.job_limits.has_explicit_limits();
+            let pre_caps = merge_host_sandbox_capabilities(
+                launcher.supported_capabilities(&spec.sandbox),
+                &spec,
+                None,
+            );
             if let Err(msg) = spec.sandbox.validate_against(pre_caps) {
                 return Err(WireErrorPayload::new(
                     "process.sandbox_unsupported",
@@ -1368,14 +1398,11 @@ impl WorkerSupervisor {
                 )
             })?;
 
-            let mut final_caps = launched.capabilities;
-            final_caps.env_filtered = !spec.inherit_all_env;
-            final_caps.process_tree_isolated =
-                final_caps.process_tree_isolated || managed.is_tree_isolated();
-            final_caps.resource_limits_applied =
-                final_caps.resource_limits_applied
-                    || (spec.job_limits.has_explicit_limits() && managed.has_job_limits());
-            final_caps.ui_isolated = final_caps.ui_isolated || ui_applied;
+            let final_caps = merge_host_sandbox_capabilities(
+                launched.capabilities,
+                &spec,
+                Some((&managed, ui_applied)),
+            );
             if let Err(msg) = spec.sandbox.validate_against(final_caps) {
                 managed.terminate_and_reap();
                 return Err(WireErrorPayload::new(
@@ -1652,6 +1679,31 @@ impl Drop for WorkerSupervisor {
     }
 }
 
+/// Single source of truth composing launcher-provided capabilities with host-guaranteed
+/// supervision primitives (`env_filtered`, `ManagedChild` process-tree / job-limits / Win32 UI).
+fn merge_host_sandbox_capabilities(
+    mut caps: SandboxCapabilities,
+    spec: &WorkerSpec,
+    post_managed: Option<(&ManagedChild, bool)>,
+) -> SandboxCapabilities {
+    caps.env_filtered = caps.env_filtered || !spec.inherit_all_env;
+    match post_managed {
+        None => {
+            caps.process_tree_isolated = caps.process_tree_isolated || cfg!(unix) || cfg!(windows);
+            caps.resource_limits_applied = caps.resource_limits_applied
+                || (cfg!(windows) && spec.job_limits.has_explicit_limits());
+            caps.ui_isolated = caps.ui_isolated || (cfg!(windows) && spec.sandbox.deny_ui_access);
+        }
+        Some((managed, ui_applied)) => {
+            caps.process_tree_isolated = caps.process_tree_isolated || managed.is_tree_isolated();
+            caps.resource_limits_applied = caps.resource_limits_applied
+                || (spec.job_limits.has_explicit_limits() && managed.has_job_limits());
+            caps.ui_isolated = caps.ui_isolated || ui_applied;
+        }
+    }
+    caps
+}
+
 fn cancel_payload(caller_cancel: &CancelToken, certainty: &'static str) -> WireErrorPayload {
     if caller_cancel.is_cancelled() {
         WireErrorPayload::host_cancel(certainty, "remote worker call cancelled by caller")
@@ -1830,5 +1882,79 @@ mod tests {
             writer.cancel_request(999, "host_cancel".to_string()),
             CancelDisposition::DispatchedToWorker
         );
+    }
+
+    #[test]
+    fn update_config_paths_handles_nested_dot_paths_and_rejects_invalid_paths_atomically() {
+        let spec = WorkerSpec::new(
+            std::env::temp_dir().join("dummy-worker"),
+            std::env::temp_dir(),
+            default_safe_env_allowlist(),
+        );
+        let sup = WorkerSupervisor::new(
+            spec,
+            json!({
+                "timeout": 10,
+                "nested": { "keep": true, "limit": 5 }
+            }),
+        );
+        sup.update_config_paths(&[
+            ("timeout".to_string(), json!(20)),
+            ("nested.limit".to_string(), json!(99)),
+            ("deep.a.b".to_string(), json!("ok")),
+            (" ".to_string(), json!(2)),
+        ])
+        .expect("valid flat, nested, and whitespace paths");
+
+        let err = sup
+            .update_config_paths(&[
+                ("timeout".to_string(), json!(999)),
+                ("a..b".to_string(), json!(1)),
+            ])
+            .expect_err("invalid path must reject atomically");
+        assert_eq!(err.code, "process.invalid_config_path");
+        assert_eq!(err.certainty, "not_executed");
+
+        let overlap_err = sup
+            .update_config_paths(&[
+                ("timeout".to_string(), json!(888)),
+                ("nested".to_string(), json!({})),
+                ("nested.limit".to_string(), json!(1)),
+            ])
+            .expect_err("overlapping parent/child paths must reject atomically");
+        assert_eq!(overlap_err.code, "process.invalid_config_path");
+        assert_eq!(overlap_err.certainty, "not_executed");
+
+        let latest = sup
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest_config
+            .clone();
+        assert_eq!(latest["timeout"], json!(20));
+        assert_eq!(latest["nested"]["keep"], json!(true));
+        assert_eq!(latest["nested"]["limit"], json!(99));
+        assert_eq!(latest["deep"]["a"]["b"], json!("ok"));
+        assert_eq!(latest[" "], json!(2));
+    }
+
+    #[test]
+    fn merge_host_sandbox_capabilities_is_symmetric_across_pre_and_post_launch() {
+        let mut spec = WorkerSpec::new(
+            std::env::temp_dir().join("dummy-worker"),
+            std::env::temp_dir(),
+            default_safe_env_allowlist(),
+        );
+        spec.sandbox = SandboxPolicy::strict().with_deny_ui_access(true);
+        let launcher = DefaultProcessLauncher;
+        let pre = super::merge_host_sandbox_capabilities(
+            launcher.supported_capabilities(&spec.sandbox),
+            &spec,
+            None,
+        );
+        assert!(pre.env_filtered);
+        assert!(pre.process_tree_isolated);
+        assert_eq!(pre.ui_isolated, cfg!(windows));
+        assert!(!pre.resource_limits_applied);
     }
 }

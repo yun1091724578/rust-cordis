@@ -277,6 +277,8 @@ struct WriterQueue {
     closed: bool,
     queued_bytes: usize,
     control: VecDeque<Vec<u8>>,
+    stream_credits: HashMap<u64, u32>,
+    stream_credit_order: VecDeque<u64>,
     data: VecDeque<(Option<u64>, Vec<u8>)>,
 }
 
@@ -324,16 +326,52 @@ impl FrameWriter {
                 closed: false,
                 queued_bytes: 0,
                 control: VecDeque::new(),
+                stream_credits: HashMap::new(),
+                stream_credit_order: VecDeque::new(),
                 data: VecDeque::new(),
             }),
             ready: Condvar::new(),
         }
     }
 
+    /// Coalesce stream flow-control credits per active `id` in O(1) memory so bursts across
+    /// many concurrent streams can never exhaust `WRITER_CONTROL_QUEUE_CAP` or tear down a
+    /// healthy worker.
+    pub(crate) fn send_stream_credit(
+        &self,
+        id: u64,
+        credits: u32,
+    ) -> std::result::Result<(), SendFrameError> {
+        if credits == 0 {
+            return Ok(());
+        }
+        let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err(SendFrameError::Broken(WireErrorPayload::disconnected(
+                &self.error_codes,
+                "worker stdin pipe is closed",
+            )));
+        }
+        let needs_push = {
+            let entry = guard.stream_credits.entry(id).or_insert(0);
+            let was_empty = *entry == 0;
+            *entry = entry.saturating_add(credits);
+            was_empty
+        };
+        if needs_push {
+            guard.stream_credit_order.push_back(id);
+        }
+        self.ready.notify_one();
+        Ok(())
+    }
+
     pub(crate) fn send_frame(
         &self,
         frame: &HostToWorker,
     ) -> std::result::Result<(), SendFrameError> {
+        if let HostToWorker::StreamCredit { id, credits } = frame {
+            return self.send_stream_credit(*id, *credits);
+        }
         let mut encoded = serde_json::to_vec(frame).map_err(|e| {
             SendFrameError::Overloaded(WireErrorPayload::protocol_not_executed(
                 &self.error_codes,
@@ -356,10 +394,7 @@ impl FrameWriter {
 
         let is_control = matches!(
             frame,
-            HostToWorker::Ping { .. }
-                | HostToWorker::Cancel { .. }
-                | HostToWorker::Shutdown { .. }
-                | HostToWorker::StreamCredit { .. }
+            HostToWorker::Ping { .. } | HostToWorker::Cancel { .. } | HostToWorker::Shutdown { .. }
         );
         let cancel_target_id = match frame {
             HostToWorker::Cancel { id, .. } => Some(*id),
@@ -386,14 +421,7 @@ impl FrameWriter {
             // Causal ordering invariant: if `Req(target_id)` is still queued in `guard.data` and
             // has NOT been written to the pipe yet, excise it in-place so `Cancel` can never
             // overtake `Req` and the worker never executes a cancelled request.
-            if let Some(pos) = guard
-                .data
-                .iter()
-                .position(|(queued_id, _)| *queued_id == Some(target_id))
-            {
-                if let Some((_, removed)) = guard.data.remove(pos) {
-                    guard.queued_bytes = guard.queued_bytes.saturating_sub(removed.len());
-                }
+            if Self::excise_unsent_request_and_clear_credits(&mut guard, target_id) {
                 return Ok(());
             }
         }
@@ -426,11 +454,8 @@ impl FrameWriter {
         Ok(())
     }
 
-    /// Cancel a previously enqueued request: excises it in-place if still buffered in memory
-    /// (`ExcisedBeforeSend`, provably `not_executed`), otherwise enqueues a best-effort `Cancel`
-    /// control frame (`DispatchedToWorker`, `unknown`).
-    pub(crate) fn cancel_request(&self, target_id: u64, reason: String) -> CancelDisposition {
-        let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+    fn excise_unsent_request_and_clear_credits(guard: &mut WriterQueue, target_id: u64) -> bool {
+        guard.stream_credits.remove(&target_id);
         if let Some(pos) = guard
             .data
             .iter()
@@ -439,6 +464,17 @@ impl FrameWriter {
             if let Some((_, removed)) = guard.data.remove(pos) {
                 guard.queued_bytes = guard.queued_bytes.saturating_sub(removed.len());
             }
+            return true;
+        }
+        false
+    }
+
+    /// Cancel a previously enqueued request: excises it in-place if still buffered in memory
+    /// (`ExcisedBeforeSend`, provably `not_executed`), otherwise enqueues a best-effort `Cancel`
+    /// control frame (`DispatchedToWorker`, `unknown`).
+    pub(crate) fn cancel_request(&self, target_id: u64, reason: String) -> CancelDisposition {
+        let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if Self::excise_unsent_request_and_clear_credits(&mut guard, target_id) {
             return CancelDisposition::ExcisedBeforeSend;
         }
         if !guard.closed && guard.control.len() < WRITER_CONTROL_QUEUE_CAP {
@@ -462,6 +498,8 @@ impl FrameWriter {
     pub(crate) fn close_after_control(&self) {
         let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         guard.closed = true;
+        guard.stream_credits.clear();
+        guard.stream_credit_order.clear();
         let dropped: usize = guard.data.drain(..).map(|(_, d)| d.len()).sum();
         guard.queued_bytes = guard.queued_bytes.saturating_sub(dropped);
         self.ready.notify_all();
@@ -480,6 +518,20 @@ impl FrameWriter {
                 guard.queued_bytes = guard.queued_bytes.saturating_sub(ctrl.len());
                 return Some(ctrl);
             }
+            while let Some(id) = guard.stream_credit_order.pop_front() {
+                if let Some(credits) = guard.stream_credits.remove(&id) {
+                    if credits > 0 {
+                        if let Ok(mut encoded) =
+                            serde_json::to_vec(&HostToWorker::StreamCredit { id, credits })
+                        {
+                            if encoded.len() <= self.max_frame_bytes {
+                                encoded.push(b'\n');
+                                return Some(encoded);
+                            }
+                        }
+                    }
+                }
+            }
             if guard.closed {
                 return None;
             }
@@ -496,6 +548,8 @@ impl FrameWriter {
         guard.closed = true;
         guard.queued_bytes = 0;
         guard.control.clear();
+        guard.stream_credits.clear();
+        guard.stream_credit_order.clear();
         guard.data.clear();
         self.ready.notify_all();
     }
@@ -741,6 +795,64 @@ mod tests {
         assert!(
             writer.next_batch().is_none(),
             "unsent Req(7) and Cancel(7) must both be excised cleanly"
+        );
+    }
+
+    #[test]
+    fn frame_writer_coalesces_thousands_of_stream_credits_without_filling_control_queue() {
+        let writer = FrameWriter::new(DEFAULT_MAX_FRAME_BYTES, WireErrorCodes::default());
+        for _ in 0..2_000 {
+            writer
+                .send_stream_credit(42, 1)
+                .expect("coalesced stream credits must never overflow control queue");
+        }
+        writer
+            .send_stream_credit(99, 3)
+            .expect("second stream credit");
+        writer
+            .send_frame(&HostToWorker::Ping { seq: 1 })
+            .expect("ping must still fit in control queue");
+        // Cancelling stream 99 discards its pending coalesced credits.
+        let _ = writer.cancel_request(99, "host_cancel".to_string());
+
+        let b1 = writer.next_batch().expect("ping first");
+        let f1: HostToWorker = serde_json::from_slice(&b1).unwrap();
+        assert!(matches!(f1, HostToWorker::Ping { seq: 1 }));
+
+        let b2 = writer.next_batch().expect("cancel second");
+        let f2: HostToWorker = serde_json::from_slice(&b2).unwrap();
+        assert!(matches!(f2, HostToWorker::Cancel { id: 99, .. }));
+
+        let b3 = writer.next_batch().expect("coalesced credit third");
+        let f3: HostToWorker = serde_json::from_slice(&b3).unwrap();
+        assert!(matches!(
+            f3,
+            HostToWorker::StreamCredit {
+                id: 42,
+                credits: 2_000
+            }
+        ));
+        writer.close_after_control();
+        assert!(writer.next_batch().is_none());
+    }
+
+    #[test]
+    fn frame_writer_send_frame_cancel_clears_stream_credits_for_dispatched_stream() {
+        let writer = FrameWriter::new(DEFAULT_MAX_FRAME_BYTES, WireErrorCodes::default());
+        writer.send_stream_credit(77, 5).expect("enqueue credit");
+        writer
+            .send_frame(&HostToWorker::Cancel {
+                id: 77,
+                reason: "host_cancel".to_string(),
+            })
+            .expect("cancel dispatched stream via send_frame");
+        let frame_bytes = writer.next_batch().expect("cancel frame");
+        let frame: HostToWorker = serde_json::from_slice(&frame_bytes).unwrap();
+        assert!(matches!(frame, HostToWorker::Cancel { id: 77, .. }));
+        writer.close_after_control();
+        assert!(
+            writer.next_batch().is_none(),
+            "coalesced stream credits for cancelled stream 77 must be cleared"
         );
     }
 }

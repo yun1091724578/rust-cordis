@@ -7,7 +7,7 @@ Cordis 的 Rust 实现：服务容器 + epoch 驱动的 fiber 生命周期 + 可
 本仓是**可信组件**的插件式服务运行时 / SDK，作为 **Agent 底座 + 单进程模块化服务宿主 + 自演进（RSI）部署与观测地板** 的共享内核；**不是**分布式网络微服务框架，也**不提供** OS 安全沙箱或无感状态迁移。支持契约与证据索引见 [`docs/support-contract.md`](docs/support-contract.md)。
 
 - **共享内核（`rust-cordis-core`）**：服务组合、依赖树与声明式 `optional_inject`、生命周期与 `apply`/`drain`/`dispose` 三段停机预算、`Ctx::spawn_scoped`、正交控制面 `CallContext`（协作取消、`correlation_id`、宿主绑定身份）、单一 `TypeId` 结构化 `ErrorPayload` 与 `TraceSink`。
-- **第一公民载体（T1 + T3）**：以 **T1（进程内原生组合）+ T3（`rust-cordis-process` 受监管子进程隔离）** 为主轴。`rust-cordis-process` 已按 [ADR 0001](docs/adr/0001-second-carrier.md) 边界上提为独立发布 crate（零改动 `core`/`abi`），并已在下游 `cordis-agent` 与仓内参考套件（`examples/modular-service-host`、`examples/rsi-substrate`）中落地。
+- **第一公民载体（T1 + T3）**：以 **T1（进程内原生组合）+ T3（`rust-cordis-process` 受监管子进程隔离）** 为主轴。`rust-cordis-process` 已按 [ADR 0001](docs/adr/0001-second-carrier.md) 边界上提为独立发布 crate（零改动 `core`/`abi`），并已在下游 `elfin` 与仓内参考套件（`examples/modular-service-host`、`examples/rsi-substrate`）中落地。
 - **T2（同进程 `cdylib` 装载 / HMR / 封存）**：进入**冻结维护期**——保留既有 C ABI 兼容与来源准入（[ADR 0005](docs/adr/0005-trust-model-and-plugin-source-boundary.md)），不再扩张新特性。
 - **当前落地范围（`0.2.0`）**：`#[cordis::service]` 宏支持 `CallContext` 与 `#[stream]`、`rust-cordis-process` 独立 T3 载体（含可选 IO JSON Schema 校验、环境变量过滤、进程树回收与二进制 SHA-256 固定）、跨载体 `TraceRecord` 归因（含 `variant_sha256`），以及仓内 T3 双进程金丝雀与候选评估参考套件（`examples/rsi-substrate`）。
 

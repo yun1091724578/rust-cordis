@@ -1958,6 +1958,12 @@ const T2_HOST_MAX_SRC_LINES: usize = 30_200;
 
 fn parse_direct_dependencies_section(toml_text: &str) -> Vec<String> {
     let mut deps = Vec::new();
+    let mut push_dep = |raw: &str| {
+        let name = raw.trim().trim_matches('"').trim_matches('\'');
+        if !name.is_empty() && !deps.iter().any(|existing| existing == name) {
+            deps.push(name.to_string());
+        }
+    };
     let mut in_deps = false;
     for raw_line in toml_text.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
@@ -1965,14 +1971,32 @@ fn parse_direct_dependencies_section(toml_text: &str) -> Vec<String> {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            in_deps = line == "[dependencies]";
+            let header = &line[1..line.len() - 1];
+            if header == "dependencies"
+                || (header.starts_with("target.") && header.ends_with(".dependencies"))
+            {
+                in_deps = true;
+            } else if let Some(sub) = header.strip_prefix("dependencies.") {
+                in_deps = false;
+                if let Some(crate_name) = sub.split('.').next() {
+                    push_dep(crate_name);
+                }
+            } else if header.starts_with("target.") {
+                in_deps = false;
+                if let Some((_, sub)) = header.split_once(".dependencies.") {
+                    if let Some(crate_name) = sub.split('.').next() {
+                        push_dep(crate_name);
+                    }
+                }
+            } else {
+                in_deps = false;
+            }
             continue;
         }
         if in_deps {
             if let Some((key, _)) = line.split_once('=') {
-                let name = key.trim().trim_matches('"');
-                if !name.is_empty() {
-                    deps.push(name.to_string());
+                if let Some(crate_name) = key.trim().split('.').next() {
+                    push_dep(crate_name);
                 }
             }
         }
@@ -3150,7 +3174,7 @@ version = "0.1.3"
         std::fs::create_dir_all(&bad_src).unwrap();
         std::fs::write(
             bad.path.join("crates/host/Cargo.toml"),
-            "[package]\nname = \"rust-cordis-host\"\n\n[dependencies]\ncordis-core = \"0.2\"\nreqwest = \"0.12\"\n",
+            "[package]\nname = \"rust-cordis-host\"\n\n[dependencies]\ncordis-core = \"0.2\"\nreqwest = \"0.12\"\nbaz.version = \"0.1\"\n\n[dependencies.foo]\nversion = \"0.1\"\n\n[target.'cfg(windows)'.dependencies]\nwinapi = \"0.3\"\n\n[target.'cfg(unix)'.dependencies.bar]\nversion = \"0.1\"\n",
         )
         .unwrap();
         std::fs::write(bad_src.join("lib.rs"), "a\nb\nc\nd\n").unwrap();
@@ -3159,6 +3183,22 @@ version = "0.1.3"
         assert!(
             problems.iter().any(|p| p.contains("reqwest")),
             "新增依赖必须被拦截：{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("baz")),
+            "dotted key 新增依赖必须被拦截：{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("foo")),
+            "[dependencies.<crate>] 子表新增依赖必须被拦截：{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("winapi")),
+            "target-specific 新增依赖必须被拦截：{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("bar")),
+            "[target.<cfg>.dependencies.<crate>] 子表新增依赖必须被拦截：{problems:?}"
         );
         assert!(
             problems.iter().any(|p| p.contains("源文件数")),

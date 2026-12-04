@@ -58,6 +58,8 @@ pub trait CallInterceptor: Send + Sync + 'static {
     }
 
     /// 调用结算后的同步观测点（无论成功、业务错误或取消均会触发）。
+    ///
+    /// 仅对已进入过 `before_call` 的拦截器按逆序配对回调（对称 unwind）。
     fn after_call(&self, _call: &CallInvocation, _outcome: &Outcome, _elapsed: Duration) {}
 }
 
@@ -90,13 +92,16 @@ fn interceptor_panic_error(name: &str, payload: &(dyn std::any::Any + Send)) -> 
 }
 
 /// 按注册顺序执行 `before_call` 链；任一拒绝、错误或 panic 立即 fail-closed 返回。
+///
+/// 在进入每个拦截器前推进 `entered_count`，保证后续 `after_call` 仅对实际进入过的拦截器对称逆序回调。
 pub(crate) async fn run_before_interceptors(
     interceptors: &[Arc<dyn CallInterceptor>],
     call: &CallInvocation,
     mut args: Config,
     cancel: &CancelToken,
+    entered_count: &std::sync::atomic::AtomicUsize,
 ) -> std::result::Result<Config, Box<ErrorPayload>> {
-    for interceptor in interceptors {
+    for (idx, interceptor) in interceptors.iter().enumerate() {
         if cancel.is_cancelled() {
             return Err(Box::new(
                 ErrorPayload::new("call cancelled during interceptor chain")
@@ -106,6 +111,7 @@ pub(crate) async fn run_before_interceptors(
                     .with_retry("unknown"),
             ));
         }
+        entered_count.store(idx + 1, std::sync::atomic::Ordering::Release);
         let fut = match std::panic::catch_unwind(AssertUnwindSafe(|| {
             interceptor.before_call(call.clone(), args.clone(), cancel.clone())
         })) {
@@ -150,14 +156,17 @@ pub(crate) async fn run_before_interceptors(
     Ok(args)
 }
 
-/// 按逆序执行 `after_call` 通知；单个观测器 panic 不会影响其他观测器或调用结算。
+/// 按逆序执行 `after_call` 通知（仅覆盖已进入 `before_call` 的前 `entered_count` 个拦截器）；
+/// 单个观测器 panic 不会影响其他观测器或调用结算。
 pub(crate) fn run_after_interceptors(
     interceptors: &[Arc<dyn CallInterceptor>],
+    entered_count: usize,
     call: &CallInvocation,
     outcome: &Outcome,
     elapsed: Duration,
 ) {
-    for interceptor in interceptors.iter().rev() {
+    let limit = entered_count.min(interceptors.len());
+    for interceptor in interceptors[..limit].iter().rev() {
         let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
             interceptor.after_call(call, outcome, elapsed);
         }));

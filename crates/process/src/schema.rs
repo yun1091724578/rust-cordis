@@ -131,24 +131,33 @@ fn validate_definition_at(
     }
 
     if let Some(allowed) = obj.get("enum") {
-        if !allowed.is_array() {
+        let Some(arr) = allowed.as_array() else {
             return Err(format!("{path}.enum: must be an array"));
+        };
+        if arr.is_empty() {
+            return Err(format!("{path}.enum: must not be empty"));
         }
     }
 
-    for kw in ["minLength", "maxLength"] {
-        if let Some(v) = obj.get(kw) {
-            if v.as_u64().is_none() {
-                return Err(format!("{path}.{kw}: must be a non-negative integer"));
-            }
+    if let Some(v) = obj.get("minLength") {
+        if v.as_u64().is_none() {
+            return Err(format!("{path}.minLength: must be a non-negative integer"));
+        }
+    }
+    if let Some(v) = obj.get("maxLength") {
+        if v.as_u64().is_none() {
+            return Err(format!("{path}.maxLength: must be a non-negative integer"));
         }
     }
 
-    for kw in ["minimum", "maximum"] {
-        if let Some(v) = obj.get(kw) {
-            if v.as_f64().is_none() {
-                return Err(format!("{path}.{kw}: must be a finite number"));
-            }
+    if let Some(v) = obj.get("minimum") {
+        if v.as_f64().is_none() {
+            return Err(format!("{path}.minimum: must be a finite number"));
+        }
+    }
+    if let Some(v) = obj.get("maximum") {
+        if v.as_f64().is_none() {
+            return Err(format!("{path}.maximum: must be a finite number"));
         }
     }
 
@@ -193,6 +202,7 @@ fn validate_definition_at(
 /// Validate `instance` against a lightweight JSON Schema subset (`type`, `required`, `properties`,
 /// `additionalProperties`, `items`, `enum`, `minLength`, `maxLength`, `minimum`, `maximum`).
 pub fn validate_json_schema(schema: &Value, instance: &Value) -> std::result::Result<(), String> {
+    validate_json_schema_definition(schema)?;
     validate_at(schema, instance, "$", 0)
 }
 
@@ -215,21 +225,6 @@ fn validate_at(
         };
     };
 
-    for key in obj.keys() {
-        if !is_supported_schema_keyword(key) {
-            return Err(format!(
-                "{path}: unsupported JSON schema keyword `{key}` (rejected fail-closed)"
-            ));
-        }
-    }
-    if let Some(items_schema) = obj.get("items") {
-        if items_schema.is_array() {
-            return Err(format!(
-                "{path}.items: tuple-array items schema is not supported"
-            ));
-        }
-    }
-
     if let Some(expected_type) = obj.get("type") {
         check_type(expected_type, instance, path)?;
     }
@@ -240,17 +235,27 @@ fn validate_at(
         }
     }
 
+    let min_len = obj.get("minLength").and_then(Value::as_u64);
+    let max_len = obj.get("maxLength").and_then(Value::as_u64);
+    let min_num = obj.get("minimum").and_then(Value::as_f64);
+    let max_num = obj.get("maximum").and_then(Value::as_f64);
+    let required_keys: Option<Vec<&str>> = obj
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect());
+    let props_obj = obj.get("properties").and_then(Value::as_object);
+
     match instance {
         Value::String(s) => {
             let char_len = s.chars().count();
-            if let Some(min) = obj.get("minLength").and_then(Value::as_u64) {
+            if let Some(min) = min_len {
                 if (char_len as u64) < min {
                     return Err(format!(
                         "{path}: string length {char_len} is less than minLength {min}"
                     ));
                 }
             }
-            if let Some(max) = obj.get("maxLength").and_then(Value::as_u64) {
+            if let Some(max) = max_len {
                 if (char_len as u64) > max {
                     return Err(format!(
                         "{path}: string length {char_len} exceeds maxLength {max}"
@@ -260,12 +265,12 @@ fn validate_at(
         }
         Value::Number(num) => {
             if let Some(val) = num.as_f64() {
-                if let Some(min) = obj.get("minimum").and_then(Value::as_f64) {
+                if let Some(min) = min_num {
                     if val < min {
                         return Err(format!("{path}: number {val} is less than minimum {min}"));
                     }
                 }
-                if let Some(max) = obj.get("maximum").and_then(Value::as_f64) {
+                if let Some(max) = max_num {
                     if val > max {
                         return Err(format!("{path}: number {val} exceeds maximum {max}"));
                     }
@@ -281,20 +286,17 @@ fn validate_at(
             }
         }
         Value::Object(map) => {
-            if let Some(req) = obj.get("required").and_then(Value::as_array) {
-                for key_val in req {
-                    if let Some(key) = key_val.as_str() {
-                        if !map.contains_key(key) {
-                            return Err(format!("{path}: missing required property `{key}`"));
-                        }
+            if let Some(req) = &required_keys {
+                for key in req {
+                    if !map.contains_key(*key) {
+                        return Err(format!("{path}: missing required property `{key}`"));
                     }
                 }
             }
-            let props = obj.get("properties").and_then(Value::as_object);
             let addl = obj.get("additionalProperties");
             for (k, v) in map {
                 let child_path = format!("{path}.{k}");
-                if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                if let Some(prop_schema) = props_obj.and_then(|p| p.get(k)) {
                     validate_at(prop_schema, v, &child_path, depth + 1)?;
                 } else if let Some(addl_schema) = addl {
                     match addl_schema {
@@ -421,6 +423,70 @@ mod tests {
             assert!(
                 validate_json_schema_definition(&bad).is_err(),
                 "expected invalid schema definition to be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_validate_json_schema_fails_closed_on_malformed_keywords() {
+        for (bad_schema, sample) in [
+            (json!({"enum": 123}), json!(123)),
+            (json!({"enum": []}), json!(123)),
+            (json!({"required": "a"}), json!({"a": 1})),
+            (json!({"required": [1]}), json!({"a": 1})),
+            (json!({"properties": []}), json!({"a": 1})),
+            (json!({"minLength": -1}), json!("abc")),
+            (json!({"minimum": "x"}), json!(5)),
+        ] {
+            assert!(
+                validate_json_schema(&bad_schema, &sample).is_err(),
+                "direct validate_json_schema must fail closed on malformed schema: {bad_schema}"
+            );
+            assert!(
+                validate_json_schema_definition(&bad_schema).is_err(),
+                "validate_json_schema_definition must reject malformed schema: {bad_schema}"
+            );
+        }
+    }
+
+    #[test]
+    fn contradictory_bounds_allow_non_matching_types_and_absent_optional_properties_while_rejecting_matching_instances(
+    ) {
+        let nullable_num = json!({"type": ["number", "null"], "minimum": 10, "maximum": 5});
+        assert!(validate_json_schema_definition(&nullable_num).is_ok());
+        assert!(validate_json_schema(&nullable_num, &json!(null)).is_ok());
+        assert!(validate_json_schema(&nullable_num, &json!(7)).is_err());
+
+        let optional_str = json!({
+            "type": "object",
+            "properties": {
+                "opt": { "type": "string", "minLength": 5, "maxLength": 2 }
+            }
+        });
+        assert!(validate_json_schema_definition(&optional_str).is_ok());
+        assert!(validate_json_schema(&optional_str, &json!({})).is_ok());
+        assert!(validate_json_schema(&optional_str, &json!({"opt": "abc"})).is_err());
+    }
+
+    #[test]
+    fn direct_validate_json_schema_rejects_unvisited_malformed_nested_subschemas() {
+        for (bad_schema, sample) in [
+            (
+                json!({ "type": "array", "items": { "type": "string", "pattern": "^x$" } }),
+                json!([]),
+            ),
+            (
+                json!({ "type": "object", "additionalProperties": { "oneOf": [{ "type": "string" }] } }),
+                json!({}),
+            ),
+            (
+                json!({ "type": "object", "properties": { "unused": { "minLength": -1 } } }),
+                json!({}),
+            ),
+        ] {
+            assert!(
+                validate_json_schema(&bad_schema, &sample).is_err(),
+                "direct validate_json_schema must reject unvisited malformed nested schema: {bad_schema}"
             );
         }
     }

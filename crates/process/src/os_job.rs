@@ -255,8 +255,10 @@ impl ManagedChild {
         #[cfg(windows)]
         let (job, ui_applied) = match WinJobHandle::create(limits) {
             Ok(j) => {
-                // Apply UI restrictions BEFORE assigning the child process so there is no
-                // window where the child runs inside the Job before UI limits take effect.
+                // Configure UI restrictions on the Job Object before assigning the child handle.
+                // Note: `std::process::Command::spawn()` starts the child running immediately, so a
+                // brief post-spawn attach window exists; zero-window confinement requires a custom
+                // `ProcessLauncher` (`CREATE_SUSPENDED` / AppContainer).
                 // Whether UI failure is fatal is decided solely by `SandboxPolicy::validate_against`.
                 let ui_ok = if deny_ui_access {
                     j.apply_ui_restrictions().is_ok()

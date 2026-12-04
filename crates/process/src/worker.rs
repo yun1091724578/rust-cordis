@@ -59,11 +59,8 @@ fn write_worker_frame<W: Write>(
     let mut line =
         serde_json::to_string(frame).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     if line.len() > max_frame_bytes {
-        if let WorkerToHost::Res {
-            id, ok: Some(_), ..
-        } = frame
-        {
-            let bounded_err = WorkerToHost::Res {
+        let fallback = match frame {
+            WorkerToHost::Res { id, .. } => Some(WorkerToHost::Res {
                 id: *id,
                 ok: None,
                 err: Some(WireErrorPayload::protocol_unknown(
@@ -73,7 +70,20 @@ fn write_worker_frame<W: Write>(
                         line.len()
                     ),
                 )),
-            };
+            }),
+            WorkerToHost::StreamEnd { id, .. } => Some(WorkerToHost::StreamEnd {
+                id: *id,
+                err: Some(WireErrorPayload::protocol_unknown(
+                    error_codes,
+                    format!(
+                        "worker stream_end ({} bytes) exceeds max_frame_bytes ({max_frame_bytes})",
+                        line.len()
+                    ),
+                )),
+            }),
+            _ => None,
+        };
+        if let Some(bounded_err) = fallback {
             line = serde_json::to_string(&bounded_err)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         }
@@ -807,5 +817,72 @@ mod tests {
             IgnoreEmitErrHandler,
         )
         .expect("stdin EOF during stream must exit cleanly without writing to closed pipe");
+    }
+
+    #[test]
+    fn stdio_worker_io_bounds_oversized_stream_end_and_res_errors_without_exiting() {
+        struct OversizedErrHandler;
+        impl StdioWorkerHandler for OversizedErrHandler {
+            fn capabilities(&self) -> Vec<String> {
+                vec!["stream".to_string()]
+            }
+            fn handle(&mut self, req: WorkerRequest) -> Result<Value, WireErrorPayload> {
+                if req.method == "ok" {
+                    return Ok(json!({ "alive": true }));
+                }
+                Err(WireErrorPayload::new(
+                    "worker.big_err",
+                    "business",
+                    "reported",
+                    "never",
+                    "e".repeat(2048),
+                ))
+            }
+            fn handle_stream(
+                &mut self,
+                _req: WorkerRequest,
+                _emit: &mut dyn FnMut(Value) -> Result<(), WireErrorPayload>,
+            ) -> Result<(), WireErrorPayload> {
+                Err(WireErrorPayload::new(
+                    "worker.big_stream_err",
+                    "business",
+                    "reported",
+                    "never",
+                    "s".repeat(2048),
+                ))
+            }
+        }
+
+        let input = concat!(
+            r#"{"type":"req","id":1,"method":"big_err","args":{}}"#,
+            "\n",
+            r#"{"type":"req_stream","id":2,"method":"big_stream","args":{},"initial_credits":1}"#,
+            "\n",
+            r#"{"type":"req","id":3,"method":"ok","args":{}}"#,
+            "\n",
+            r#"{"type":"shutdown","deadline_ms":100}"#,
+            "\n",
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut output = Vec::new();
+        run_stdio_worker_io(&mut reader, &mut output, "0.2.0", 1024, OversizedErrHandler)
+            .expect("oversized Res(Err) and StreamEnd(Err) must downgrade without killing worker");
+
+        let lines: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[1]["type"], json!("res"));
+        assert_eq!(lines[1]["id"], json!(1));
+        assert_eq!(lines[1]["err"]["code"], json!("process.protocol"));
+        assert_eq!(lines[2]["type"], json!("stream_end"));
+        assert_eq!(lines[2]["id"], json!(2));
+        assert_eq!(lines[2]["err"]["code"], json!("process.protocol"));
+        assert_eq!(
+            lines[3],
+            json!({"type": "res", "id": 3, "ok": {"alive": true}})
+        );
     }
 }

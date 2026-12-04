@@ -47,7 +47,7 @@ async fn caller_uid_is_scoped_to_the_poll() {
             Ok(Config::Null)
         }
     };
-    let future = scope_caller(Box::pin(inner), 7, None);
+    let future = scope_caller_with_span(Box::pin(inner), 7, None, 0);
     assert_eq!(current_caller_uid(), 0, "作用域外必须是 0");
     let value = future.await.unwrap();
     assert_eq!(value, Config::Null);
@@ -58,7 +58,7 @@ async fn caller_uid_is_scoped_to_the_poll() {
 #[test]
 fn caller_uid_is_restored_after_inner_panic() {
     let inner: BoxFuture<Result<Config>> = Box::pin(async { panic!("poll 边界 panic") });
-    let mut future = scope_caller(inner, 7, Some(Arc::from("sess-panic")));
+    let mut future = scope_caller_with_span(inner, 7, Some(Arc::from("sess-panic")), 0);
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
     let caught = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut future).poll(&mut cx)));

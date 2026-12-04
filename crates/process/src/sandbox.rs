@@ -123,10 +123,11 @@ pub trait ProcessLauncher: Send + Sync + fmt::Debug {
 }
 
 /// Default zero-dependency [`ProcessLauncher`]:
-/// - Windows: reports `ui_isolated` when `deny_ui_access` is requested (enforced via Win32 Job
-///   Object `JOB_OBJECT_UILIMIT_ALL` in `ManagedChild::attach_with_ui_restrictions`).
 /// - Linux: enforces `PR_SET_NO_NEW_PRIVS` via `pre_exec` when `deny_privilege_escalation` is set.
-/// - Honestly reports `network_isolated = false` and `fs_isolated = false` so `Strict` fails closed.
+/// - Unix: places the child in its own process group (`process_tree_isolated = cfg!(unix)`).
+/// - Leaves `env_filtered`, Windows Job `resource_limits_applied`, and Windows `ui_isolated` to
+///   `WorkerSupervisor` (composed symmetrically by `merge_host_sandbox_capabilities`), and honestly
+///   reports `network_isolated = false` and `fs_isolated = false` so `Strict` fails closed.
 #[derive(Debug, Default)]
 pub struct DefaultProcessLauncher;
 
@@ -137,11 +138,11 @@ impl ProcessLauncher for DefaultProcessLauncher {
 
     fn supported_capabilities(&self, policy: &SandboxPolicy) -> SandboxCapabilities {
         SandboxCapabilities {
-            env_filtered: true,
-            process_tree_isolated: true,
+            env_filtered: false,
+            process_tree_isolated: cfg!(unix),
             resource_limits_applied: false,
             no_new_privs: cfg!(target_os = "linux") && policy.deny_privilege_escalation,
-            ui_isolated: cfg!(windows) && policy.deny_ui_access,
+            ui_isolated: false,
             network_isolated: false,
             fs_isolated: false,
         }

@@ -273,16 +273,6 @@ impl<F: Future + Unpin> Future for ScopedCaller<F> {
     }
 }
 
-/// 给一个内核 iface 调用套上 caller 与 correlation 作用域。
-#[allow(dead_code)]
-pub(crate) fn scope_caller<T: 'static>(
-    future: BoxFuture<Result<T>>,
-    caller_uid: u64,
-    correlation_id: Option<Arc<str>>,
-) -> BoxFuture<Result<T>> {
-    Box::pin(ScopedCaller::new(caller_uid, correlation_id, future))
-}
-
 /// 给一个内核 iface 调用套上 caller、correlation 与调用 Span 作用域。
 pub(crate) fn scope_caller_with_span<T: 'static>(
     future: BoxFuture<Result<T>>,

@@ -469,6 +469,35 @@ impl Drop for RootKeepalive {
     }
 }
 
+struct CallProgress {
+    entered_interceptors: std::sync::atomic::AtomicUsize,
+    entered_provider: std::sync::atomic::AtomicBool,
+}
+
+impl CallProgress {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered_interceptors: std::sync::atomic::AtomicUsize::new(0),
+            entered_provider: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn entered_interceptors(&self) -> usize {
+        self.entered_interceptors
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn mark_provider_entered(&self) {
+        self.entered_provider
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn entered_provider(&self) -> bool {
+        self.entered_provider
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 struct PreparedIfaceCall {
     started: std::time::Instant,
     traced: bool,
@@ -484,6 +513,19 @@ struct PreparedIfaceCall {
     call_variant_slot: Arc<std::sync::OnceLock<Arc<str>>>,
     call_ctx: CallContext,
     invocation: Option<crate::CallInvocation>,
+}
+
+impl PreparedIfaceCall {
+    /// 统一判定本次调用是否需要向 `CURRENT_SPAN_ID` 压入 Span 作用域：
+    /// 只要开启 `TraceSink` 或安装了 `CallInterceptor`（且提供者非 T2 独占派发），
+    /// 就传播 `call_id`，避免仅装拦截器时子调用丢失 `parent_call_id`。
+    fn active_span_id(&self) -> u64 {
+        if (self.traced || self.has_interceptors) && self.iface.trace_native_calls() {
+            self.call_id
+        } else {
+            0
+        }
+    }
 }
 
 impl Context {
@@ -965,6 +1007,7 @@ impl Context {
             Ok(p) => p,
             Err(err) => return Box::pin(async move { Err(err) }),
         };
+        let span_id = prepared.active_span_id();
         let PreparedIfaceCall {
             started,
             traced,
@@ -981,7 +1024,6 @@ impl Context {
             call_ctx,
             invocation,
         } = prepared;
-        let trace_native = iface.trace_native_calls();
         let store = self.store.clone();
         let (trace_service, trace_method) = (service.to_string(), method.to_string());
         let check_correlation = correlation_id.clone();
@@ -1024,8 +1066,8 @@ impl Context {
                 None
             };
             let record_native = traced && iface.trace_native_calls();
-            let entered_provider = if traced || has_interceptors {
-                Some(Arc::new(std::sync::atomic::AtomicBool::new(false)))
+            let progress = if traced || has_interceptors {
+                Some(CallProgress::new())
             } else {
                 None
             };
@@ -1046,7 +1088,7 @@ impl Context {
                     record_native,
                     interceptors: interceptors.clone(),
                     invocation: invocation.clone(),
-                    entered_provider: entered_provider.clone().unwrap(),
+                    progress: Arc::clone(progress.as_ref().unwrap()),
                     settled: false,
                 })
             } else {
@@ -1055,15 +1097,22 @@ impl Context {
             let effective_args =
                 if let (Some(chain), Some(inv)) = (interceptors.as_deref(), invocation.as_ref()) {
                     let cancel_tok = call_ctx.cancel();
-                    match crate::interceptor::run_before_interceptors(chain, inv, args, cancel_tok)
-                        .await
+                    let entered_counter = &progress.as_ref().unwrap().entered_interceptors;
+                    match crate::interceptor::run_before_interceptors(
+                        chain,
+                        inv,
+                        args,
+                        cancel_tok,
+                        entered_counter,
+                    )
+                    .await
                     {
                         Ok(next) => next,
                         Err(payload) => {
                             let code = payload.code.as_str();
                             let code_str = if code.is_empty() { "iface_error" } else { code };
                             if let Some(g) = settlement.as_mut() {
-                                g.settle(crate::trace::Outcome::Err(code_str.into()), true);
+                                g.settle(crate::trace::Outcome::Err(code_str.into()));
                             }
                             return Err(payload);
                         }
@@ -1072,8 +1121,8 @@ impl Context {
                     args
                 };
 
-            if let Some(flag) = entered_provider.as_ref() {
-                flag.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(p) = progress.as_ref() {
+                p.mark_provider_entered();
             }
             let result = iface
                 .call(call_ctx, trace_method.clone(), effective_args)
@@ -1086,7 +1135,7 @@ impl Context {
                 }
             };
             if let Some(g) = settlement.as_mut() {
-                g.settle(outcome, false);
+                g.settle(outcome);
             }
             result
         });
@@ -1095,7 +1144,6 @@ impl Context {
             completed: false,
             inner,
         });
-        let span_id = if traced && trace_native { call_id } else { 0 };
         if traced || has_interceptors || correlation_id.is_some() || span_id != 0 {
             crate::trace::scope_caller_with_span(future, caller_uid, correlation_id, span_id)
         } else {
@@ -1130,6 +1178,7 @@ impl Context {
         opts: CallOptions,
     ) -> Result<crate::AsyncStream> {
         let prepared = self.prepare_iface_call(service, method, opts, true)?;
+        let span_id = prepared.active_span_id();
         let PreparedIfaceCall {
             started,
             traced,
@@ -1200,8 +1249,8 @@ impl Context {
         };
         let record_native = traced && iface.trace_native_calls();
         let trace_name = format!("{service}.{method}");
-        let entered_provider = if traced || has_interceptors {
-            Some(Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        let progress = if traced || has_interceptors {
+            Some(CallProgress::new())
         } else {
             None
         };
@@ -1222,7 +1271,7 @@ impl Context {
                 record_native,
                 interceptors: interceptors.clone(),
                 invocation: invocation.clone(),
-                entered_provider: entered_provider.clone().unwrap(),
+                progress: Arc::clone(progress.as_ref().unwrap()),
                 settled: false,
             })
         } else {
@@ -1234,38 +1283,41 @@ impl Context {
             let _guard = correlation_id
                 .as_ref()
                 .map(|cid| crate::trace::enter_correlation(Some(cid.clone())));
-            let _span_guard =
-                (record_native && call_id != 0).then(|| crate::trace::enter_call_span(call_id));
+            let _span_guard = (span_id != 0).then(|| crate::trace::enter_call_span(span_id));
             if let (Some(chain), Some(inv)) = (interceptors.clone(), invocation.clone()) {
                 let iface_c = Arc::clone(&iface);
                 let method_owned = method.to_string();
                 let sink_c = sink.clone();
-                let entered_flag = entered_provider.clone();
+                let progress_c = progress.clone();
                 Box::pin(async move {
                     let cancel_tok = call_ctx.cancel();
+                    let entered_counter = &progress_c.as_ref().unwrap().entered_interceptors;
                     let effective_args = match crate::interceptor::run_before_interceptors(
-                        &chain, &inv, args, cancel_tok,
+                        &chain,
+                        &inv,
+                        args,
+                        cancel_tok,
+                        entered_counter,
                     )
                     .await
                     {
                         Ok(next) => next,
                         Err(payload) => return Err(payload as crate::Error),
                     };
-                    if let Some(flag) = entered_flag.as_ref() {
-                        flag.store(true, std::sync::atomic::Ordering::Release);
+                    if let Some(p) = progress_c.as_ref() {
+                        p.mark_provider_entered();
                     }
                     iface_c
                         .call_stream(call_ctx, method_owned, effective_args, sink_c)
                         .await
                 })
             } else {
-                if let Some(flag) = entered_provider.as_ref() {
-                    flag.store(true, std::sync::atomic::Ordering::Release);
+                if let Some(p) = progress.as_ref() {
+                    p.mark_provider_entered();
                 }
                 iface.call_stream(call_ctx, method.to_string(), args, sink.clone())
             }
         };
-        let span_id = if record_native { call_id } else { 0 };
         if traced
             || has_interceptors
             || span_id != 0
@@ -1292,9 +1344,8 @@ impl Context {
                     None => crate::trace::Outcome::Ok,
                 };
                 if let Some(g) = settlement.as_mut() {
-                    g.entered_provider
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    g.settle(outcome, false);
+                    g.progress.mark_provider_entered();
+                    g.settle(outcome);
                 }
                 stream.attach_call_cancel(cancel_slot);
                 Ok(stream)
@@ -1304,10 +1355,7 @@ impl Context {
                 let code = crate::classify_error_code(err.as_ref(), "iface_error");
                 let outcome = crate::trace::Outcome::Err(code.into_owned().into_boxed_str());
                 if let Some(g) = settlement.as_mut() {
-                    let intercepted = !g
-                        .entered_provider
-                        .load(std::sync::atomic::Ordering::Acquire);
-                    g.settle(outcome, intercepted);
+                    g.settle(outcome);
                 }
                 Err(err)
             }
@@ -1319,7 +1367,7 @@ impl Context {
                          无法把后台任务纳入生命周期",
                     );
                     if let Some(g) = settlement.as_mut() {
-                        g.settle(crate::trace::Outcome::Err(err.code().into()), false);
+                        g.settle(crate::trace::Outcome::Err(err.code().into()));
                     }
                     sink.fail_error(err);
                     return Ok(stream);
@@ -1345,20 +1393,12 @@ impl Context {
                         settlement: Option<Arc<std::sync::Mutex<Option<CallSettlementGuard>>>>,
                     }
                     impl StreamTaskPanicGuard {
-                        fn settle_guard(
-                            &mut self,
-                            outcome: crate::trace::Outcome,
-                            force_intercepted: Option<bool>,
-                        ) {
+                        fn settle_guard(&mut self, outcome: crate::trace::Outcome) {
                             if let Some(slot) = self.settlement.take() {
                                 if let Some(mut g) =
                                     slot.lock().unwrap_or_else(|e| e.into_inner()).take()
                                 {
-                                    let intercepted = force_intercepted.unwrap_or_else(|| {
-                                        !g.entered_provider
-                                            .load(std::sync::atomic::Ordering::Acquire)
-                                    });
-                                    g.settle(outcome, intercepted);
+                                    g.settle(outcome);
                                 }
                             }
                         }
@@ -1370,10 +1410,7 @@ impl Context {
                                     crate::StreamErrorKind::TaskAborted,
                                     "流式服务执行异常终止（panic 或任务被中止）",
                                 );
-                                self.settle_guard(
-                                    crate::trace::Outcome::Err(err.code().into()),
-                                    None,
-                                );
+                                self.settle_guard(crate::trace::Outcome::Err(err.code().into()));
                                 if !self.sink.is_finished() {
                                     self.sink.fail_error(err);
                                 }
@@ -1393,7 +1430,7 @@ impl Context {
                             crate::StreamErrorKind::Cancelled,
                             "流式调用已取消：调用方或生命周期已关闭",
                         );
-                        guard.settle_guard(crate::trace::Outcome::Err(err.code().into()), None);
+                        guard.settle_guard(crate::trace::Outcome::Err(err.code().into()));
                         task_sink.fail_error(err);
                         guard.settled = true;
                         return;
@@ -1405,10 +1442,7 @@ impl Context {
                                 crate::StreamErrorKind::Cancelled,
                                 "流式调用已取消：调用方或生命周期已关闭",
                             );
-                            guard.settle_guard(
-                                crate::trace::Outcome::Err(err.code().into()),
-                                None,
-                            );
+                            guard.settle_guard(crate::trace::Outcome::Err(err.code().into()));
                             task_sink.fail_error(err);
                             guard.settled = true;
                         }
@@ -1419,17 +1453,14 @@ impl Context {
                                         Some(code) => crate::trace::Outcome::Err(code),
                                         None => crate::trace::Outcome::Ok,
                                     };
-                                    guard.settle_guard(outcome, Some(false));
+                                    guard.settle_guard(outcome);
                                 }
                                 Err(err) => {
                                     let code =
                                         crate::classify_error_code(err.as_ref(), "iface_error");
-                                    guard.settle_guard(
-                                        crate::trace::Outcome::Err(
-                                            code.into_owned().into_boxed_str(),
-                                        ),
-                                        None,
-                                    );
+                                    guard.settle_guard(crate::trace::Outcome::Err(
+                                        code.into_owned().into_boxed_str(),
+                                    ));
                                     task_sink.fail_error(err);
                                 }
                             }
@@ -1443,13 +1474,7 @@ impl Context {
                     );
                     if let Some(slot) = shared_settlement {
                         if let Some(mut g) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                            let intercepted = !g
-                                .entered_provider
-                                .load(std::sync::atomic::Ordering::Acquire);
-                            g.settle(
-                                crate::trace::Outcome::Err(stream_err.code().into()),
-                                intercepted,
-                            );
+                            g.settle(crate::trace::Outcome::Err(stream_err.code().into()));
                         }
                     }
                     sink.fail_error(stream_err);
@@ -1972,19 +1997,26 @@ struct CallSettlementGuard {
     record_native: bool,
     interceptors: Option<Vec<Arc<dyn crate::CallInterceptor>>>,
     invocation: Option<crate::CallInvocation>,
-    entered_provider: Arc<std::sync::atomic::AtomicBool>,
+    progress: Arc<CallProgress>,
     settled: bool,
 }
 
 impl CallSettlementGuard {
-    fn settle(&mut self, outcome: crate::trace::Outcome, intercepted_before_provider: bool) {
+    fn settle(&mut self, outcome: crate::trace::Outcome) {
         if self.settled {
             return;
         }
         self.settled = true;
         let elapsed = self.started.elapsed();
+        let intercepted_before_provider = !self.progress.entered_provider();
         if let (Some(chain), Some(inv)) = (self.interceptors.as_deref(), self.invocation.as_ref()) {
-            crate::interceptor::run_after_interceptors(chain, inv, &outcome, elapsed);
+            crate::interceptor::run_after_interceptors(
+                chain,
+                self.progress.entered_interceptors(),
+                inv,
+                &outcome,
+                elapsed,
+            );
         }
         let should_trace = if intercepted_before_provider {
             self.traced
@@ -2024,13 +2056,7 @@ impl CallSettlementGuard {
 impl Drop for CallSettlementGuard {
     fn drop(&mut self) {
         if !self.settled {
-            let intercepted = !self
-                .entered_provider
-                .load(std::sync::atomic::Ordering::Acquire);
-            self.settle(
-                crate::trace::Outcome::Err("host_cancel".into()),
-                intercepted,
-            );
+            self.settle(crate::trace::Outcome::Err("host_cancel".into()));
         }
     }
 }

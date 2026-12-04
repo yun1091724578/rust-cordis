@@ -758,3 +758,265 @@ async fn spawn_native_task_failure_records_lifecycle_unavailable_not_host_cancel
     );
     app.close().await;
 }
+
+#[tokio::test]
+async fn interceptor_only_without_trace_sink_propagates_span_tree_and_unwinds_entered_only() {
+    struct SpanAndOrderRecorder {
+        name: &'static str,
+        deny_leaf: bool,
+        events: Arc<Mutex<Vec<String>>>,
+        leaf_spans: Arc<Mutex<Vec<(u64, u64)>>>,
+    }
+
+    impl CallInterceptor for SpanAndOrderRecorder {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn before_call(
+            &self,
+            call: CallInvocation,
+            _args: Config,
+            _cancel: CancelToken,
+        ) -> BoxFuture<std::result::Result<InterceptDecision, ErrorPayload>> {
+            self.events.lock().unwrap().push(format!(
+                "before:{}:{}.{}",
+                self.name, call.service, call.method
+            ));
+            if call.service.as_ref() == "leaf" {
+                self.leaf_spans
+                    .lock()
+                    .unwrap()
+                    .push((call.call_id, call.parent_call_id));
+            }
+            let deny = self.deny_leaf && call.service.as_ref() == "leaf";
+            Box::pin(async move {
+                if deny {
+                    return Ok(InterceptDecision::Deny(
+                        ErrorPayload::new("denied at i2")
+                            .with_code("i2.denied")
+                            .with_category("business")
+                            .with_certainty("not_executed"),
+                    ));
+                }
+                Ok(InterceptDecision::Allow)
+            })
+        }
+
+        fn after_call(&self, call: &CallInvocation, _outcome: &Outcome, _elapsed: Duration) {
+            self.events.lock().unwrap().push(format!(
+                "after:{}:{}.{}",
+                self.name, call.service, call.method
+            ));
+        }
+    }
+
+    // Part A: Interceptor-only app (no TraceSink) must still propagate call_id -> parent_call_id.
+    let app = App::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let leaf_spans = Arc::new(Mutex::new(Vec::new()));
+    app.add_call_interceptor(Arc::new(SpanAndOrderRecorder {
+        name: "i1",
+        deny_leaf: false,
+        events: Arc::clone(&events),
+        leaf_spans: Arc::clone(&leaf_spans),
+    }));
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen_spans = Arc::new(Mutex::new(Vec::new()));
+    let c1 = Arc::clone(&calls);
+    let sp1 = Arc::clone(&seen_spans);
+    app.plugin(
+        plugin_fn("leaf", Inject::default(), move |ctx, _| {
+            let calls = Arc::clone(&c1);
+            let seen_spans = Arc::clone(&sp1);
+            Box::pin(async move {
+                let s = Arc::new(LeafService {
+                    calls,
+                    seen_args: Arc::new(Mutex::new(Vec::new())),
+                    seen_spans,
+                });
+                ctx.provide("leaf", Dyn::shared(Arc::clone(&s)).with_adapter(s))?;
+                Ok(())
+            })
+        }),
+        Config::Null,
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        plugin_fn("mid", Inject::of(&["leaf"]), |ctx, _| {
+            Box::pin(async move {
+                let s = Arc::new(MidService { ctx: ctx.clone() });
+                ctx.provide("mid", Dyn::shared(Arc::clone(&s)).with_adapter(s))?;
+                Ok(())
+            })
+        }),
+        Config::Null,
+    )
+    .await
+    .unwrap();
+
+    let out = app
+        .root
+        .call_iface("mid", 1, "forward", json!({ "x": 1 }))
+        .await
+        .unwrap();
+    assert_eq!(out["ok"], true);
+    let recorded_leaf = leaf_spans.lock().unwrap().clone();
+    assert_eq!(recorded_leaf.len(), 1);
+    assert_ne!(recorded_leaf[0].0, 0);
+    assert_ne!(
+        recorded_leaf[0].1, 0,
+        "interceptor-only nested call must inherit non-zero parent_call_id"
+    );
+    app.close().await;
+
+    // Part B: [i1_allow, i2_deny, i3_never_entered] -> i3 must never receive before_call OR after_call.
+    let app2 = App::new();
+    let events2 = Arc::new(Mutex::new(Vec::new()));
+    let spans2 = Arc::new(Mutex::new(Vec::new()));
+    app2.add_call_interceptor(Arc::new(SpanAndOrderRecorder {
+        name: "i1",
+        deny_leaf: false,
+        events: Arc::clone(&events2),
+        leaf_spans: Arc::clone(&spans2),
+    }));
+    app2.add_call_interceptor(Arc::new(SpanAndOrderRecorder {
+        name: "i2",
+        deny_leaf: true,
+        events: Arc::clone(&events2),
+        leaf_spans: Arc::clone(&spans2),
+    }));
+    app2.add_call_interceptor(Arc::new(SpanAndOrderRecorder {
+        name: "i3",
+        deny_leaf: false,
+        events: Arc::clone(&events2),
+        leaf_spans: Arc::clone(&spans2),
+    }));
+    let calls2 = Arc::new(AtomicUsize::new(0));
+    let c2 = Arc::clone(&calls2);
+    app2.plugin(
+        plugin_fn("leaf", Inject::default(), move |ctx, _| {
+            let calls = Arc::clone(&c2);
+            Box::pin(async move {
+                let s = Arc::new(LeafService {
+                    calls,
+                    seen_args: Arc::new(Mutex::new(Vec::new())),
+                    seen_spans: Arc::new(Mutex::new(Vec::new())),
+                });
+                ctx.provide("leaf", Dyn::shared(Arc::clone(&s)).with_adapter(s))?;
+                Ok(())
+            })
+        }),
+        Config::Null,
+    )
+    .await
+    .unwrap();
+
+    let err = app2
+        .root
+        .call_iface("leaf", 1, "echo", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<ErrorPayload>().unwrap().code,
+        "i2.denied"
+    );
+    assert_eq!(calls2.load(Ordering::SeqCst), 0);
+    let evs = events2.lock().unwrap().clone();
+    assert_eq!(
+        evs,
+        vec![
+            "before:i1:leaf.echo",
+            "before:i2:leaf.echo",
+            "after:i2:leaf.echo",
+            "after:i1:leaf.echo",
+        ]
+    );
+    app2.close().await;
+}
+
+/// Note: a disposed plugin `Ctx` fails earlier at `resolve` with `Error::Inactive`, so
+/// calling from `root_ctx` outside Tokio exercises the non-fiber / `spawn_native_task` fallback path.
+#[tokio::test]
+async fn no_fiber_async_interceptor_on_non_native_traced_service_records_trace() {
+    struct SyncNonNativeService;
+    impl ExternService for SyncNonNativeService {
+        fn service(&self) -> &str {
+            "non_native"
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn methods(&self) -> Vec<String> {
+            vec!["ping".to_string()]
+        }
+        fn trace_native_calls(&self) -> bool {
+            false
+        }
+        fn is_async_stream(&self) -> bool {
+            false
+        }
+        fn call(&self, _ctx: CallContext, _m: String, _a: Config) -> BoxFuture<Result<Config>> {
+            Box::pin(async { Ok(json!({ "ok": true })) })
+        }
+    }
+    struct YieldingAllow;
+    impl CallInterceptor for YieldingAllow {
+        fn name(&self) -> &str {
+            "yielding_allow"
+        }
+        fn before_call(
+            &self,
+            _call: CallInvocation,
+            _args: Config,
+            _cancel: CancelToken,
+        ) -> BoxFuture<std::result::Result<InterceptDecision, ErrorPayload>> {
+            Box::pin(async {
+                tokio::task::yield_now().await;
+                Ok(InterceptDecision::Allow)
+            })
+        }
+    }
+
+    let app = App::new();
+    let sink = Arc::new(RecordingSink::default());
+    assert!(app.set_trace_sink(sink.clone()));
+    app.add_call_interceptor(Arc::new(YieldingAllow));
+    app.plugin(
+        plugin_fn("non-native-provider", Inject::default(), |ctx, _| {
+            Box::pin(async move {
+                let s = Arc::new(SyncNonNativeService);
+                ctx.provide("non_native", Dyn::shared(Arc::clone(&s)).with_adapter(s))?;
+                Ok(())
+            })
+        }),
+        Config::Null,
+    )
+    .await
+    .unwrap();
+
+    let root_ctx = app.root.clone();
+    let mut stream = std::thread::spawn(move || {
+        root_ctx
+            .call_iface_stream("non_native", 1, "ping", json!({}))
+            .expect("returns stream failing with LifecycleUnavailable")
+    })
+    .join()
+    .unwrap();
+    let err = stream.next().await.unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<cordis_core::StreamError>()
+            .unwrap()
+            .code(),
+        "cordis.stream.lifecycle_unavailable"
+    );
+    let recs = sink.take();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(
+        recs[0].outcome,
+        Outcome::Err("cordis.stream.lifecycle_unavailable".into())
+    );
+    app.close().await;
+}
