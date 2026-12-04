@@ -13,6 +13,11 @@
 
 ## 版本摘要
 
+- **`0.2.1`**（待发布，详见 [ADR 0014](adr/0014-carrier-unified-pipeline-span-tree-interceptors-and-t3-parity.md)）：
+  - **内核自有 Call Span 树与统一调用管线**：`rust-cordis-core` 新增 `current_call_id`、`enter_call_span`、`scope_call_span`、`CallContext::{call_id, parent_call_id}`，并在 `ScopedTaskFuture`（`Ctx::spawn_scoped`）自动继承父 Span 与 `correlation_id`；`call_iface_with` 与 `call_iface_stream_with` 收口到共享 `prepare_iface_call` 与统一 `CallSettlementGuard`（支持可失败 `spawn_native_task` 所有权交接）；T2 `rust-cordis-host` 移除私有 `CALL_SCOPE` 并统一复用内核 Span 作用域。
+  - **Fail-Closed `CallInterceptor` 链**：`App::add_call_interceptor` 支持顺序异步 `before_call`（`Allow` / `AllowWithArgs` / `Deny(ErrorPayload)`，监听 `CancelToken` 即时取消并隔离同步/异步 panic 为 `interceptor_panic`）与逆序 `after_call`（含 Future `drop`/超时兜底）。
+  - **T3 载体全对等流式与 Span 透传**：`rust-cordis-process` 增量扩展 `"stream"` capability（`ReqStream` / `StreamCredit` / `StreamChunk` / `StreamEnd`）与 `call_id` / `parent_call_id` 透传，`ProcessService` 实现 `ExternService::call_stream`，新增 `InFlightGuard` RAII 取消安全守卫与 `worker.rs` 流期多路复用帧缓冲（`MAX_DEFERRED_FRAMES = 256`）及 `StreamAbortReason` 终态机，并对旧 worker 透明降级。
+  - **显式 Fail-Closed 沙箱边界与 `ProcessLauncher`**：新增 `SandboxPolicy`（`SandboxEnforcement::{Advisory, Strict}`）、`SandboxCapabilities` 与可插拔 `ProcessLauncher` / `DefaultProcessLauncher`（Windows Win32 Job `JOB_OBJECT_UILIMIT_ALL`、Linux `PR_SET_NO_NEW_PRIVS`），启动前后双重校验，在 `Strict` 模式下对未实现能力 fail-closed 拒绝（`process.sandbox_unsupported`）。
 - **`0.2.0`**（tag `v0.2.0`）：
   - **破坏性变更**：`TraceRecord` 标记为 `#[non_exhaustive]` 并新增 `pub variant_sha256: Option<Arc<str>>`、`TraceRecord::new` 与 `TraceRecord::with_variant_sha256`。
   - **跨载体归因与架构加固**：新增无锁 per-call `CallContext::{record_variant_sha256, variant_sha256}` 与 `ExternService::variant_sha256`，实现 T2 cdylib 与 T3 worker 每次调用的精确 `variant_sha256` 追踪归因；`rust-cordis-process` 拆分为 `default = ["host"]` 与零 Tokio 纯 `std` `worker` SDK；统一工作进程二进制规范化解析消除 check-vs-use 分裂；拆分 `SendFrameError::{Overloaded, Broken}` 隔离背压与断管；锁内原子排队 `reconfigure` / `update_config_paths`；`MethodIoSchema` 门禁对未支持 JSON Schema 关键字 fail-closed 拒绝；`xtask arch` 强化为严格下层依赖 DAG 守卫；新增 `examples/modular-service-host` 与 `examples/rsi-substrate` 阶段 4 T3 闭环。
