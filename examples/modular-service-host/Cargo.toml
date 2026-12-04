@@ -1,0 +1,27 @@
+[package]
+name = "modular-service-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Non-agent single-process modular service host combining T1 macros, volatile hot config, correlation tracing, and T3 process worker"
+publish = false
+
+[lib]
+name = "modular_service_host"
+path = "src/lib.rs"
+
+[[bin]]
+name = "modular-service-host"
+path = "src/main.rs"
+
+[[bin]]
+name = "modular-compute-worker"
+path = "src/worker.rs"
+
+[dependencies]
+cordis = { workspace = true }
+cordis-core = { workspace = true }
+cordis-process = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
