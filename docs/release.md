@@ -13,7 +13,7 @@
 
 ## 版本摘要
 
-- **`0.2.1`**（待发布，详见 [ADR 0014](adr/0014-carrier-unified-pipeline-span-tree-interceptors-and-t3-parity.md)）：
+- **`0.2.1`**（tag `v0.2.1`，详见 [ADR 0014](adr/0014-carrier-unified-pipeline-span-tree-interceptors-and-t3-parity.md)）：
   - **内核自有 Call Span 树与统一调用管线**：`rust-cordis-core` 新增 `current_call_id`、`enter_call_span`、`scope_call_span`、`CallContext::{call_id, parent_call_id}`，并在 `ScopedTaskFuture`（`Ctx::spawn_scoped`）自动继承父 Span 与 `correlation_id`；`call_iface_with` 与 `call_iface_stream_with` 收口到共享 `prepare_iface_call` 与统一 `CallSettlementGuard`（支持可失败 `spawn_native_task` 所有权交接）；T2 `rust-cordis-host` 移除私有 `CALL_SCOPE` 并统一复用内核 Span 作用域。
   - **Fail-Closed `CallInterceptor` 链**：`App::add_call_interceptor` 支持顺序异步 `before_call`（`Allow` / `AllowWithArgs` / `Deny(ErrorPayload)`，监听 `CancelToken` 即时取消并隔离同步/异步 panic 为 `interceptor_panic`）与逆序 `after_call`（含 Future `drop`/超时兜底）。
   - **T3 载体全对等流式与 Span 透传**：`rust-cordis-process` 增量扩展 `"stream"` capability（`ReqStream` / `StreamCredit` / `StreamChunk` / `StreamEnd`）与 `call_id` / `parent_call_id` 透传，`ProcessService` 实现 `ExternService::call_stream`，新增 `InFlightGuard` RAII 取消安全守卫与 `worker.rs` 流期多路复用帧缓冲（`MAX_DEFERRED_FRAMES = 256`）及 `StreamAbortReason` 终态机，并对旧 worker 透明降级。
