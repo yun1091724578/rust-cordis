@@ -9,7 +9,7 @@ use cordis_core::{
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Configuration describing a generic T3 worker-backed Cordis service (`<service>@<version>`).
 #[derive(Debug, Clone)]
@@ -88,14 +88,13 @@ pub struct ProcessService {
     default_deadline_ms: Option<u64>,
     io_schemas: BTreeMap<String, MethodIoSchema>,
     supervisor: Arc<WorkerSupervisor>,
-    live_config: Mutex<Value>,
 }
 
 impl ProcessService {
     pub fn new(
         cfg: &ProcessServiceConfig,
         supervisor: Arc<WorkerSupervisor>,
-        config: Value,
+        _config: Value,
     ) -> Self {
         Self {
             service: cfg.service.clone(),
@@ -105,7 +104,6 @@ impl ProcessService {
             default_deadline_ms: cfg.default_deadline_ms,
             io_schemas: cfg.io_schemas.clone(),
             supervisor,
-            live_config: Mutex::new(config),
         }
     }
 
@@ -114,27 +112,13 @@ impl ProcessService {
     }
 
     pub fn reconfigure(&self, next_config: Value) -> std::result::Result<(), WireErrorPayload> {
-        *self.live_config.lock().unwrap_or_else(|e| e.into_inner()) = next_config.clone();
         self.supervisor.reconfigure(next_config)
     }
 
     pub fn update_config_paths(&self, values: &[(String, Config)]) -> Result<()> {
-        let mut guard = self.live_config.lock().unwrap_or_else(|e| e.into_inner());
-        let mut next = if guard.is_object() {
-            guard.clone()
-        } else {
-            Value::Object(serde_json::Map::new())
-        };
-        if let Some(obj) = next.as_object_mut() {
-            for (path, val) in values {
-                obj.insert(path.clone(), val.clone());
-            }
-        }
         self.supervisor
-            .reconfigure(next.clone())
-            .map_err(|e| e.to_cordis_error())?;
-        *guard = next;
-        Ok(())
+            .update_config_paths(values)
+            .map_err(|e| e.to_cordis_error())
     }
 }
 
@@ -157,10 +141,6 @@ impl ExternService for ProcessService {
 
     fn trace_native_calls(&self) -> bool {
         self.trace_native_calls
-    }
-
-    fn variant_sha256(&self) -> Option<Arc<str>> {
-        self.supervisor.verified_binary_sha256()
     }
 
     fn call(
@@ -203,21 +183,25 @@ impl ExternService for ProcessService {
         let deadline_ms = self.default_deadline_ms;
         let correlation_id = call_ctx.correlation_id().map(str::to_string);
         let caller = Some(WireCallerIdentity::from(call_ctx.caller()));
-        let cancel = call_ctx.cancel().clone();
 
         Box::pin(async move {
-            let reply = supervisor
-                .call(
+            let cancel = call_ctx.cancel().clone();
+            let caller_cancel = call_ctx.caller_cancel().clone();
+            let (outcome, worker_sha) = supervisor
+                .call_with_attribution(
                     &method,
                     args,
                     deadline_ms,
                     correlation_id,
                     caller,
                     &cancel,
-                    &cancel,
+                    &caller_cancel,
                 )
-                .await
-                .map_err(|e| e.to_cordis_error())?;
+                .await;
+            if let Some(sha) = worker_sha {
+                call_ctx.record_variant_sha256(sha);
+            }
+            let reply = outcome.map_err(|e| e.to_cordis_error())?;
 
             if let Some(schema) = output_schema.as_ref() {
                 if let Err(detail) = validate_json_schema(schema, &reply) {

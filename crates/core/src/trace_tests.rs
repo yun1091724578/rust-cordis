@@ -387,3 +387,75 @@ async fn extern_service_variant_sha256_propagates_to_call_and_stream_traces() {
 
     app.close().await;
 }
+
+#[tokio::test]
+async fn call_context_record_variant_sha256_isolates_per_call_attribution() {
+    struct PerCallService;
+
+    impl crate::ExternService for PerCallService {
+        fn service(&self) -> &str {
+            "percall@1"
+        }
+
+        fn version(&self) -> u32 {
+            1
+        }
+
+        fn methods(&self) -> Vec<String> {
+            vec!["run".to_string()]
+        }
+
+        fn has_method(&self, method: &str) -> bool {
+            method == "run"
+        }
+
+        fn trace_native_calls(&self) -> bool {
+            true
+        }
+
+        fn call(
+            &self,
+            ctx: crate::CallContext,
+            _method: String,
+            args: Config,
+        ) -> BoxFuture<Result<Config>> {
+            Box::pin(async move {
+                if let Some(sha) = args.get("sha").and_then(|v| v.as_str()) {
+                    ctx.record_variant_sha256(sha);
+                }
+                Ok(serde_json::json!({"ok": true}))
+            })
+        }
+    }
+
+    let app = App::new();
+    let records = collect(&app);
+    app.root
+        .provide_iface("percall@1", Arc::new(PerCallService))
+        .expect("provide");
+
+    let sha_a = "aaaa".repeat(16);
+    let sha_b = "bbbb".repeat(16);
+    app.root
+        .call_iface("percall@1", 1, "run", serde_json::json!({"sha": sha_a}))
+        .await
+        .expect("call a");
+    app.root
+        .call_iface("percall@1", 1, "run", serde_json::json!({"sha": sha_b}))
+        .await
+        .expect("call b");
+    app.root
+        .call_iface("percall@1", 1, "run", Config::Null)
+        .await
+        .expect("call none");
+
+    {
+        let rec = records.lock().unwrap();
+        assert_eq!(rec.len(), 3);
+        assert_eq!(rec[0].variant_sha256.as_deref(), Some(sha_a.as_str()));
+        assert_eq!(rec[1].variant_sha256.as_deref(), Some(sha_b.as_str()));
+        assert!(rec[2].variant_sha256.is_none());
+    }
+
+    app.close().await;
+}

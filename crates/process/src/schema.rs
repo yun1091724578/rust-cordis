@@ -59,6 +59,41 @@ fn validate_at(
         };
     };
 
+    for key in obj.keys() {
+        let supported = matches!(
+            key.as_str(),
+            "type"
+                | "enum"
+                | "minLength"
+                | "maxLength"
+                | "minimum"
+                | "maximum"
+                | "items"
+                | "required"
+                | "properties"
+                | "additionalProperties"
+                | "$schema"
+                | "$id"
+                | "title"
+                | "description"
+                | "default"
+                | "examples"
+                | "$comment"
+        );
+        if !supported {
+            return Err(format!(
+                "{path}: unsupported JSON schema keyword `{key}` (rejected fail-closed)"
+            ));
+        }
+    }
+    if let Some(items_schema) = obj.get("items") {
+        if items_schema.is_array() {
+            return Err(format!(
+                "{path}.items: tuple-array items schema is not supported"
+            ));
+        }
+    }
+
     if let Some(expected_type) = obj.get("type") {
         check_type(expected_type, instance, path)?;
     }
@@ -203,5 +238,23 @@ mod tests {
         assert!(validate_json_schema(&schema, &json!({"a": -1, "b": 2})).is_err());
         assert!(validate_json_schema(&schema, &json!({"a": 1, "b": 2, "extra": true})).is_err());
         assert!(validate_json_schema(&schema, &json!({"a": 1, "b": 2, "tags": [""]})).is_err());
+    }
+
+    #[test]
+    fn rejects_unsupported_schema_keywords_and_tuple_items_fail_closed() {
+        for kw_schema in [
+            json!({"type": "string", "pattern": "^[a-z]+$"}),
+            json!({"oneOf": [{"type": "string"}, {"type": "integer"}]}),
+            json!({"const": "fixed"}),
+            json!({"$ref": "#/defs/foo"}),
+            json!({"type": "array", "items": [{"type": "string"}]}),
+        ] {
+            let err = validate_json_schema(&kw_schema, &json!("abc"))
+                .expect_err("unsupported schema keyword must fail closed");
+            assert!(
+                err.contains("unsupported") || err.contains("not supported"),
+                "{err}"
+            );
+        }
     }
 }

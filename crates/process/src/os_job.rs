@@ -379,11 +379,19 @@ pub fn is_sensitive_env_name(name: &str) -> bool {
         "CREDENTIAL",
         "AUTH",
         "PRIVATE",
+        "DATABASE_URL",
+        "DSN",
+        "CONNECTION_STRING",
+        "COOKIE",
+        "BEARER",
+        "APIKEY",
     ]
     .iter()
     .any(|kw| upper.contains(kw))
 }
 
+/// Returns `true` when an env var is safe to forward to a child worker.
+/// Always rejects sensitive names (including `LC_SECRET_TOKEN`) before checking `LC_*` or `allowlist`.
 pub fn is_allowed_env_name(name: &OsStr, allowlist: &[String]) -> bool {
     let Some(s) = name.to_str() else {
         return false;
@@ -404,6 +412,9 @@ pub fn is_allowed_env_name(name: &OsStr, allowlist: &[String]) -> bool {
 }
 
 /// Clear inherited parent environment by default and forward only safe allowlisted variables.
+///
+/// Setting `inherit_all = true` is an explicit opt-in bypass that forwards the entire host
+/// environment without secret filtering; leave `false` for untrusted or RSI worker processes.
 pub fn apply_filtered_env(cmd: &mut Command, inherit_all: bool, allowlist: &[String]) {
     if inherit_all {
         return;
@@ -463,5 +474,10 @@ mod tests {
             &allow
         ));
         assert!(!is_allowed_env_name(OsStr::new("DB_PASSWORD"), &allow));
+        assert!(!is_allowed_env_name(OsStr::new("DATABASE_URL"), &allow));
+        assert!(!is_allowed_env_name(OsStr::new("REDIS_DSN"), &allow));
+        assert!(!is_allowed_env_name(OsStr::new("SESSION_COOKIE"), &allow));
+        assert!(!is_allowed_env_name(OsStr::new("MY_APIKEY"), &allow));
+        assert!(!is_allowed_env_name(OsStr::new("LC_SECRET_TOKEN"), &allow));
     }
 }

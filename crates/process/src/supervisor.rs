@@ -14,16 +14,21 @@
 //! into a standalone `rust-cordis-process` crate depending only on `rust-cordis-core`.
 
 use crate::blocking::{run_blocking_io, BlockingError};
-use crate::os_job::{apply_filtered_env, strip_windows_verbatim_prefix, JobLimits, ManagedChild};
-use crate::transport::{start_pipe_io, FrameWriter, PendingTable, PipeHandles, StderrTail};
+use crate::os_job::{
+    apply_filtered_env, is_allowed_env_name, strip_windows_verbatim_prefix, JobLimits, ManagedChild,
+};
+use crate::transport::{
+    start_pipe_io, CancelDisposition, FrameWriter, PendingTable, PipeHandles, SendFrameError,
+    StderrTail,
+};
 use crate::wire::{
     sha256_file_hex, HostToWorker, WireCallerIdentity, WireErrorCodes, WireErrorPayload,
-    DEFAULT_MAX_FRAME_BYTES, DEFAULT_WIRE_PROTOCOL_VERSION,
+    DEFAULT_MAX_FRAME_BYTES, DEFAULT_WIRE_PROTOCOL_VERSION, MAX_ALLOWED_FRAME_BYTES,
 };
 use cordis_core::{CancelToken, Ctx};
 use serde_json::Value;
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -92,6 +97,7 @@ impl WorkerSpec {
 /// Live OS child process + OS process-tree guard + NDJSON transport for a single worker generation.
 struct LiveWorker {
     pid: u32,
+    binary_sha256: Option<Arc<str>>,
     error_codes: WireErrorCodes,
     writer: Arc<FrameWriter>,
     pending: Arc<PendingTable>,
@@ -142,14 +148,20 @@ impl LiveWorker {
         let deadline = Instant::now()
             .checked_add(grace)
             .unwrap_or_else(Instant::now);
-        let mut handle = self.proc_handle.lock().unwrap_or_else(|e| e.into_inner());
-        while Instant::now() < deadline {
-            match handle.try_wait() {
+        loop {
+            let status = {
+                let mut handle = self.proc_handle.lock().unwrap_or_else(|e| e.into_inner());
+                handle.try_wait()
+            };
+            match status {
                 Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                Err(_) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => break,
             }
         }
+        let mut handle = self.proc_handle.lock().unwrap_or_else(|e| e.into_inner());
         handle.terminate_and_reap();
     }
 }
@@ -177,7 +189,6 @@ struct SupervisorState {
     config_gen: u64,
     consecutive_failures: u32,
     recent_failures: VecDeque<Instant>,
-    verified_binary_sha256: Option<Arc<str>>,
 }
 
 /// Supervised single-worker T3 RPC client reusable across any Cordis service.
@@ -194,7 +205,12 @@ fn spawn_worker_process(cmd: &mut Command) -> std::io::Result<Child> {
 }
 
 impl WorkerSupervisor {
-    pub fn new(spec: WorkerSpec, initial_config: Value) -> Arc<Self> {
+    pub fn new(mut spec: WorkerSpec, initial_config: Value) -> Arc<Self> {
+        spec.max_frame_bytes = if spec.max_frame_bytes == 0 {
+            DEFAULT_MAX_FRAME_BYTES
+        } else {
+            spec.max_frame_bytes.clamp(1024, MAX_ALLOWED_FRAME_BYTES)
+        };
         Arc::new(Self {
             spec,
             state: Mutex::new(SupervisorState {
@@ -203,7 +219,6 @@ impl WorkerSupervisor {
                 config_gen: 1,
                 consecutive_failures: 0,
                 recent_failures: VecDeque::new(),
-                verified_binary_sha256: None,
             }),
             start_gate: AsyncMutex::new(()),
             shutdown_cancel: CancelToken::new(),
@@ -266,13 +281,14 @@ impl WorkerSupervisor {
         }
     }
 
-    /// SHA-256 hex digest of the worker binary most recently verified/spawned by this supervisor.
+    /// SHA-256 hex digest of the currently published `Ready` worker binary (`None` when idle,
+    /// draining, or failed before handshake completion).
     pub fn verified_binary_sha256(&self) -> Option<Arc<str>> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .verified_binary_sha256
-            .clone()
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &guard.phase {
+            SupervisorPhase::Ready(w) => w.binary_sha256.clone(),
+            _ => None,
+        }
     }
 
     pub fn is_tripped(&self) -> bool {
@@ -285,12 +301,13 @@ impl WorkerSupervisor {
         self: &Arc<Self>,
         cancel: &CancelToken,
     ) -> std::result::Result<(), WireErrorPayload> {
-        self.ensure_live(cancel).await.map(|_| ())
+        self.ensure_live(cancel, cancel).await.map(|_| ())
     }
 
     async fn ensure_live(
         self: &Arc<Self>,
         cancel: &CancelToken,
+        caller_cancel: &CancelToken,
     ) -> std::result::Result<Arc<LiveWorker>, WireErrorPayload> {
         // Fast path: already ready and transport open.
         {
@@ -474,7 +491,7 @@ impl WorkerSupervisor {
         }
 
         let worker = match self
-            .launch_and_handshake(config_snapshot, &eff_cancel)
+            .launch_and_handshake(config_snapshot, &eff_cancel, caller_cancel)
             .await
         {
             Ok(w) => w,
@@ -534,7 +551,7 @@ impl WorkerSupervisor {
                 }
                 PublishStep::NeedsConfigure(next_gen, next_cfg) => {
                     if let Err(err) = self
-                        .send_configure_and_await(&worker, next_cfg, &eff_cancel)
+                        .send_configure_and_await(&worker, next_cfg, &eff_cancel, caller_cancel)
                         .await
                     {
                         self.reap_worker_async(worker, err.clone()).await;
@@ -562,17 +579,57 @@ impl WorkerSupervisor {
         cancel: &CancelToken,
         caller_cancel: &CancelToken,
     ) -> std::result::Result<Value, WireErrorPayload> {
+        self.call_with_attribution(
+            method,
+            args,
+            deadline_ms,
+            correlation_id,
+            caller,
+            cancel,
+            caller_cancel,
+        )
+        .await
+        .0
+    }
+
+    /// Forward an RPC request to the worker and return both the outcome and the immutable
+    /// `binary_sha256` of the exact [`LiveWorker`] generation that received the call (`None` if
+    /// rejected before dispatch or excised before hitting the pipe).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_with_attribution(
+        self: &Arc<Self>,
+        method: &str,
+        args: Value,
+        deadline_ms: Option<u64>,
+        correlation_id: Option<String>,
+        caller: Option<WireCallerIdentity>,
+        cancel: &CancelToken,
+        caller_cancel: &CancelToken,
+    ) -> (
+        std::result::Result<Value, WireErrorPayload>,
+        Option<Arc<str>>,
+    ) {
         if cancel.is_cancelled() {
-            return Err(cancel_payload(caller_cancel, "not_executed"));
+            return (Err(cancel_payload(caller_cancel, "not_executed")), None);
         }
-        let worker = self.ensure_live(cancel).await?;
+        let worker = match self.ensure_live(cancel, caller_cancel).await {
+            Ok(w) => w,
+            Err(err) => return (Err(err), None),
+        };
+        let worker_sha = worker.binary_sha256.clone();
         let id = worker.pending.alloc_req_id();
-        let rx = worker.pending.register_request(id).map_err(|_| {
-            WireErrorPayload::unavailable(
-                &self.spec.error_codes,
-                "worker transport closed before request dispatch",
-            )
-        })?;
+        let rx = match worker.pending.register_request(id) {
+            Ok(rx) => rx,
+            Err(_) => {
+                return (
+                    Err(WireErrorPayload::unavailable(
+                        &self.spec.error_codes,
+                        "worker transport closed before request dispatch",
+                    )),
+                    None,
+                );
+            }
+        };
 
         let req_frame = HostToWorker::Req {
             id,
@@ -582,12 +639,15 @@ impl WorkerSupervisor {
             correlation_id,
             caller,
         };
-        if let Err(err) = worker.writer.send_frame(&req_frame) {
+        if let Err(send_err) = worker.writer.send_frame(&req_frame) {
             worker.pending.remove_request(id);
-            if err.category == "transport" {
-                self.handle_worker_failure_async(&worker, err.clone()).await;
-            }
-            return Err(err);
+            return match send_err {
+                SendFrameError::Overloaded(err) => (Err(err), None),
+                SendFrameError::Broken(err) => {
+                    self.handle_worker_failure_async(&worker, err.clone()).await;
+                    (Err(err), worker_sha)
+                }
+            };
         }
 
         tokio::select! {
@@ -595,76 +655,119 @@ impl WorkerSupervisor {
             reply = rx => match reply {
                 Ok(Ok(val)) => {
                     self.record_success();
-                    Ok(val)
+                    (Ok(val), worker_sha)
                 }
                 Ok(Err(err)) => {
                     if err.category == "business" {
                         self.record_success();
                     }
-                    Err(err)
+                    (Err(err), worker_sha)
                 }
-                Err(_) => Err(WireErrorPayload::disconnected(
-                    &self.spec.error_codes,
-                    "worker disconnected before completing request",
-                )),
+                Err(_) => (
+                    Err(WireErrorPayload::disconnected(
+                        &self.spec.error_codes,
+                        "worker disconnected before completing request",
+                    )),
+                    worker_sha,
+                ),
             },
             _ = cancel.cancelled() => {
-                // ADR 0001 §4: enqueue one-way cancel frame (non-blocking) and settle locally
-                // IMMEDIATELY without waiting for worker acknowledgment.
+                // ADR 0001 §4: excise from memory queue if unsent (`not_executed`), otherwise
+                // enqueue one-way cancel frame and settle immediately (`unknown`).
                 worker.pending.remove_request(id);
                 let reason = if caller_cancel.is_cancelled() {
                     "host_cancel"
                 } else {
                     "host_lifecycle"
                 };
-                let _ = worker.writer.send_frame(&HostToWorker::Cancel {
-                    id,
-                    reason: reason.to_string(),
-                });
-                Err(cancel_payload(caller_cancel, "unknown"))
+                match worker.writer.cancel_request(id, reason.to_string()) {
+                    CancelDisposition::ExcisedBeforeSend => {
+                        (Err(cancel_payload(caller_cancel, "not_executed")), None)
+                    }
+                    CancelDisposition::DispatchedToWorker => {
+                        (Err(cancel_payload(caller_cancel, "unknown")), worker_sha)
+                    }
+                }
             }
         }
     }
 
     /// Update stored configuration (`config_gen += 1`) and enqueue a live `Configure` frame if a
-    /// worker is currently ready. Non-blocking; safe to call from synchronous `apply_volatile`.
+    /// worker is currently ready, all under `self.state` so concurrent `reconfigure` calls can
+    /// never reorder on the pipe.
     pub fn reconfigure(&self, new_config: Value) -> std::result::Result<(), WireErrorPayload> {
-        let maybe_worker = {
+        self.apply_config_update_locked(|_| new_config)
+    }
+
+    /// Atomically apply `(path, value)` updates against `SupervisorState::latest_config` and push
+    /// the resulting `Configure` frame if a worker is currently ready.
+    pub fn update_config_paths(
+        &self,
+        values: &[(String, Value)],
+    ) -> std::result::Result<(), WireErrorPayload> {
+        self.apply_config_update_locked(|current| {
+            let mut next = if current.is_object() {
+                current.clone()
+            } else {
+                Value::Object(serde_json::Map::new())
+            };
+            if let Some(obj) = next.as_object_mut() {
+                for (path, val) in values {
+                    obj.insert(path.clone(), val.clone());
+                }
+            }
+            next
+        })
+    }
+
+    fn apply_config_update_locked<F>(
+        &self,
+        build_next: F,
+    ) -> std::result::Result<(), WireErrorPayload>
+    where
+        F: FnOnce(&Value) -> Value,
+    {
+        let mut dead_worker: Option<(Arc<LiveWorker>, WireErrorPayload)> = None;
+        let result = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.latest_config = new_config.clone();
-            guard.config_gen = guard.config_gen.saturating_add(1);
-            match &guard.phase {
-                SupervisorPhase::Ready(w) if !w.pending.is_closed() => Some(Arc::clone(w)),
-                _ => None,
+            let next_config = build_next(&guard.latest_config);
+            if let SupervisorPhase::Ready(w) = &guard.phase {
+                if !w.pending.is_closed() {
+                    let id = w.pending.alloc_req_id();
+                    match w.writer.send_frame(&HostToWorker::Configure {
+                        id,
+                        config: next_config.clone(),
+                    }) {
+                        Ok(()) => {
+                            guard.latest_config = next_config;
+                            guard.config_gen = guard.config_gen.saturating_add(1);
+                            Ok(())
+                        }
+                        Err(SendFrameError::Overloaded(err)) => Err(err),
+                        Err(SendFrameError::Broken(err)) => {
+                            let prev = std::mem::replace(&mut guard.phase, SupervisorPhase::Idle);
+                            self.transition_to_failure_state(&mut guard);
+                            if let Some(worker) = prev.into_worker() {
+                                dead_worker = Some((worker, err.clone()));
+                            }
+                            Err(err)
+                        }
+                    }
+                } else {
+                    guard.latest_config = next_config;
+                    guard.config_gen = guard.config_gen.saturating_add(1);
+                    Ok(())
+                }
+            } else {
+                guard.latest_config = next_config;
+                guard.config_gen = guard.config_gen.saturating_add(1);
+                Ok(())
             }
         };
-        if let Some(worker) = maybe_worker {
-            let id = worker.pending.alloc_req_id();
-            if let Err(err) = worker.writer.send_frame(&HostToWorker::Configure {
-                id,
-                config: new_config,
-            }) {
-                // Non-blocking emergency termination; stdout reader thread completes OS reaping.
-                if err.category == "transport" {
-                    worker.kill_fast(err.clone());
-                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let is_current = matches!(
-                        &guard.phase,
-                        SupervisorPhase::Ready(cur) if Arc::ptr_eq(cur, &worker)
-                    );
-                    if is_current {
-                        let _prev = std::mem::replace(&mut guard.phase, SupervisorPhase::Idle);
-                        self.transition_to_failure_state(&mut guard);
-                        drop(guard);
-                        // Release `self.state` lock before dropping `_prev` so `ManagedChild::drop`
-                        // can never execute while holding the supervisor state mutex.
-                        drop(_prev);
-                    }
-                }
-                return Err(err);
-            }
+        if let Some((worker, err)) = dead_worker {
+            worker.kill_fast(err);
         }
-        Ok(())
+        result
     }
 
     /// Gracefully shut down the active worker (or kill its OS process tree after `shutdown_grace`).
@@ -713,7 +816,10 @@ impl WorkerSupervisor {
     ) -> std::result::Result<(), WireErrorPayload> {
         let seq = worker.pending.alloc_ping_seq();
         let rx = worker.pending.register_ping(seq)?;
-        worker.writer.send_frame(&HostToWorker::Ping { seq })?;
+        worker
+            .writer
+            .send_frame(&HostToWorker::Ping { seq })
+            .map_err(SendFrameError::into_payload)?;
         tokio::select! {
             biased;
             _ = stop.cancelled() => {
@@ -745,18 +851,20 @@ impl WorkerSupervisor {
         worker: &Arc<LiveWorker>,
         config: Value,
         cancel: &CancelToken,
+        caller_cancel: &CancelToken,
     ) -> std::result::Result<(), WireErrorPayload> {
         let cfg_id = worker.pending.alloc_req_id();
         let cfg_rx = worker.pending.register_request(cfg_id)?;
         worker
             .writer
-            .send_frame(&HostToWorker::Configure { id: cfg_id, config })?;
+            .send_frame(&HostToWorker::Configure { id: cfg_id, config })
+            .map_err(SendFrameError::into_payload)?;
 
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 worker.pending.remove_request(cfg_id);
-                Err(WireErrorPayload::host_cancel("not_executed", "cancelled during configure"))
+                Err(cancel_payload(caller_cancel, "not_executed"))
             }
             res = tokio::time::timeout(self.spec.handshake_timeout, cfg_rx) => match res {
                 Ok(Ok(Ok(_))) => Ok(()),
@@ -783,6 +891,7 @@ impl WorkerSupervisor {
         self: &Arc<Self>,
         config: Value,
         cancel: &CancelToken,
+        caller_cancel: &CancelToken,
     ) -> std::result::Result<Arc<LiveWorker>, WireErrorPayload> {
         let spec = self.spec.clone();
         let (hello_tx, hello_rx) = oneshot::channel();
@@ -792,21 +901,37 @@ impl WorkerSupervisor {
         let sup_weak = Arc::downgrade(self);
         let spawn_pending = Arc::clone(&pending);
         let spawn_tail = Arc::clone(&stderr_tail);
+        let caller_cancelled_flag = caller_cancel.clone();
 
         let spawned = run_blocking_io(cancel.clone(), move |task_cancel| {
             if task_cancel.is_cancelled() {
-                return Err(WireErrorPayload::host_cancel(
+                return Err(cancel_payload(
+                    &caller_cancelled_flag,
                     "not_executed",
-                    "cancelled before worker binary check",
                 ));
             }
-            let actual_sha256 = if let Some(expected_hex) = spec.expected_sha256.as_deref() {
-                let actual = sha256_file_hex(&spec.binary_path).map_err(|e| {
+            let resolved_bin = resolve_worker_binary_path(
+                &spec.binary_path,
+                &spec.cwd,
+                spec.inherit_all_env,
+                &spec.env_allowlist,
+            );
+            let (spawn_target, actual_sha256) = if let Some(expected_hex) = spec.expected_sha256.as_deref() {
+                let Some(resolved) = resolved_bin else {
+                    return Err(WireErrorPayload::unavailable(
+                        &spec.error_codes,
+                        format!(
+                            "failed resolving worker binary `{}` for SHA-256 verification",
+                            spec.binary_path.display()
+                        ),
+                    ));
+                };
+                let actual = sha256_file_hex(&resolved).map_err(|e| {
                     WireErrorPayload::unavailable(
                         &spec.error_codes,
                         format!(
                             "failed reading worker binary `{}` for SHA-256 check: {e}",
-                            spec.binary_path.display()
+                            resolved.display()
                         ),
                     )
                 })?;
@@ -818,18 +943,21 @@ impl WorkerSupervisor {
                         ),
                     ));
                 }
-                Some(Arc::<str>::from(actual))
+                (resolved, Some(Arc::<str>::from(actual)))
+            } else if let Some(resolved) = resolved_bin {
+                let sha = sha256_file_hex(&resolved).ok().map(Arc::<str>::from);
+                (resolved, sha)
             } else {
-                sha256_file_hex(&spec.binary_path).ok().map(Arc::<str>::from)
+                (spec.binary_path.clone(), None)
             };
             if task_cancel.is_cancelled() {
-                return Err(WireErrorPayload::host_cancel(
+                return Err(cancel_payload(
+                    &caller_cancelled_flag,
                     "not_executed",
-                    "cancelled before spawning worker process",
                 ));
             }
 
-            let mut cmd = build_worker_command(&spec);
+            let mut cmd = build_worker_command(&spec, &spawn_target);
             let child = spawn_worker_process(&mut cmd).map_err(|e| {
                 WireErrorPayload::unavailable(
                     &spec.error_codes,
@@ -912,6 +1040,7 @@ impl WorkerSupervisor {
 
             let live = Arc::new(LiveWorker {
                 pid,
+                binary_sha256: actual_sha256,
                 error_codes: spec.error_codes.clone(),
                 writer,
                 pending,
@@ -921,41 +1050,30 @@ impl WorkerSupervisor {
 
             // If cancelled right as threads came up, tear down immediately on this blocking thread.
             if task_cancel.is_cancelled() {
-                live.kill_and_reap_blocking(WireErrorPayload::host_cancel(
-                    "not_executed",
-                    "cancelled immediately after worker spawn",
-                ));
-                return Err(WireErrorPayload::host_cancel(
-                    "not_executed",
-                    "cancelled immediately after worker spawn",
-                ));
+                let cancel_err = cancel_payload(&caller_cancelled_flag, "not_executed");
+                live.kill_and_reap_blocking(cancel_err.clone());
+                return Err(cancel_err);
             }
-            Ok((live, actual_sha256))
+            Ok(live)
         })
         .await;
 
-        let (worker, verified_sha256) = match spawned {
-            Ok(Ok((w, sha))) => (w, sha),
+        let worker = match spawned {
+            Ok(Ok(w)) => w,
             Ok(Err(err)) => return Err(err),
-            Err(
-                BlockingError::CancelledBeforeStart(msg) | BlockingError::CancelledInFlight(msg),
-            ) => {
-                return Err(WireErrorPayload::host_cancel("not_executed", msg));
+            Err(BlockingError::CancelledBeforeStart(_) | BlockingError::CancelledInFlight(_)) => {
+                return Err(cancel_payload(caller_cancel, "not_executed"));
             }
             Err(BlockingError::Failed(msg)) => {
                 return Err(WireErrorPayload::unavailable(&self.spec.error_codes, msg));
             }
         };
-        {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.verified_binary_sha256 = verified_sha256;
-        }
 
         // Step 1: await `Hello` and negotiate protocol version.
         let hello = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                let err = WireErrorPayload::host_cancel("not_executed", "cancelled during hello");
+                let err = cancel_payload(caller_cancel, "not_executed");
                 self.reap_worker_async(worker, err.clone()).await;
                 return Err(err);
             }
@@ -1000,7 +1118,10 @@ impl WorkerSupervisor {
         }
 
         // Step 2: send initial `Configure` frame and await confirmation.
-        if let Err(err) = self.send_configure_and_await(&worker, config, cancel).await {
+        if let Err(err) = self
+            .send_configure_and_await(&worker, config, cancel, caller_cancel)
+            .await
+        {
             self.reap_worker_async(worker, err.clone()).await;
             return Err(err);
         }
@@ -1116,8 +1237,69 @@ fn cancel_payload(caller_cancel: &CancelToken, certainty: &'static str) -> WireE
     }
 }
 
-fn build_worker_command(spec: &WorkerSpec) -> Command {
-    let mut cmd = Command::new(&spec.binary_path);
+fn normalize_resolved_path(path: &Path) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    let canonical = strip_windows_verbatim_prefix(&canonical);
+    Some(canonical)
+}
+
+fn try_resolve_candidate(path: &Path) -> Option<PathBuf> {
+    if let Some(found) = normalize_resolved_path(path) {
+        return Some(found);
+    }
+    #[cfg(windows)]
+    if path.extension().is_none() {
+        if let Some(found) = normalize_resolved_path(&path.with_extension("exe")) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Resolve the worker binary path identically for both SHA-256 verification and `Command::new`
+/// (resolving relative paths against `cwd`, searching filtered `PATH` for bare command names,
+/// and appending `.exe` on Windows when missing).
+pub(crate) fn resolve_worker_binary_path(
+    binary_path: &Path,
+    cwd: &Path,
+    inherit_all_env: bool,
+    env_allowlist: &[String],
+) -> Option<PathBuf> {
+    if binary_path.as_os_str().is_empty() {
+        return None;
+    }
+    let is_bare_command = binary_path.components().count() == 1
+        && matches!(binary_path.components().next(), Some(Component::Normal(_)));
+    if !is_bare_command {
+        let candidate = if binary_path.is_absolute() {
+            binary_path.to_path_buf()
+        } else {
+            let clean_cwd = strip_windows_verbatim_prefix(cwd);
+            clean_cwd.join(binary_path)
+        };
+        return try_resolve_candidate(&candidate);
+    }
+
+    let path_allowed =
+        inherit_all_env || is_allowed_env_name(std::ffi::OsStr::new("PATH"), env_allowlist);
+    if !path_allowed {
+        return None;
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if let Some(found) = try_resolve_candidate(&dir.join(binary_path)) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn build_worker_command(spec: &WorkerSpec, executable: &Path) -> Command {
+    let mut cmd = Command::new(executable);
     cmd.args(&spec.args);
     let clean_cwd = strip_windows_verbatim_prefix(&spec.cwd);
     cmd.current_dir(clean_cwd)
@@ -1131,4 +1313,95 @@ fn build_worker_command(spec: &WorkerSpec) -> Command {
     }
     apply_filtered_env(&mut cmd, spec.inherit_all_env, &spec.env_allowlist);
     cmd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::os_job::default_safe_env_allowlist;
+    use crate::transport::FrameWriter;
+    use serde_json::json;
+
+    #[test]
+    fn resolve_worker_binary_path_uses_spec_cwd_and_windows_exe_suffix() {
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-resolve-bin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sub = dir.join("bin");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file_name = if cfg!(windows) {
+            "my_worker.exe"
+        } else {
+            "my_worker"
+        };
+        let target = sub.join(file_name);
+        std::fs::write(&target, b"dummy").unwrap();
+
+        let query = Path::new("bin/my_worker");
+        let resolved =
+            resolve_worker_binary_path(query, &dir, false, &default_safe_env_allowlist())
+                .expect("must resolve relative to spec.cwd");
+        let expected = strip_windows_verbatim_prefix(&std::fs::canonicalize(&target).unwrap());
+        assert_eq!(resolved, expected);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_frame_bytes_is_clamped_and_queue_overflow_does_not_mark_broken() {
+        let mut spec = WorkerSpec::new(
+            PathBuf::from("nonexistent"),
+            std::env::temp_dir(),
+            default_safe_env_allowlist(),
+        );
+        spec.max_frame_bytes = usize::MAX;
+        let sup = WorkerSupervisor::new(spec, Value::Null);
+        assert_eq!(sup.spec.max_frame_bytes, MAX_ALLOWED_FRAME_BYTES);
+
+        let writer = FrameWriter::new(1024, WireErrorCodes::default());
+        for i in 1..=256u64 {
+            writer
+                .send_frame(&HostToWorker::Req {
+                    id: i,
+                    method: "echo".to_string(),
+                    args: json!({}),
+                    deadline_ms: None,
+                    correlation_id: None,
+                    caller: None,
+                })
+                .expect("enqueue within cap");
+        }
+        let err = writer
+            .send_frame(&HostToWorker::Req {
+                id: 257,
+                method: "echo".to_string(),
+                args: json!({}),
+                deadline_ms: None,
+                correlation_id: None,
+                caller: None,
+            })
+            .expect_err("257th queued request must trigger Overloaded");
+        match err {
+            SendFrameError::Overloaded(payload) => {
+                assert_eq!(payload.category, "capacity");
+                assert_eq!(payload.certainty, "not_executed");
+            }
+            SendFrameError::Broken(payload) => {
+                panic!("queue full must not be classified as Broken: {payload:?}");
+            }
+        }
+        assert_eq!(
+            writer.cancel_request(256, "host_cancel".to_string()),
+            CancelDisposition::ExcisedBeforeSend
+        );
+        assert_eq!(
+            writer.cancel_request(999, "host_cancel".to_string()),
+            CancelDisposition::DispatchedToWorker
+        );
+    }
 }

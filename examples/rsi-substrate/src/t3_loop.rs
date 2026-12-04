@@ -78,6 +78,8 @@ pub struct ShadowDiffSummary {
     pub total_mirrored: usize,
     pub agreed: usize,
     pub valid_improvements: usize,
+    pub baseline_errors: usize,
+    pub candidate_errors: usize,
     pub semantic_regressions: usize,
 }
 
@@ -463,24 +465,38 @@ async fn run_shadow_diff(
                 app.root.call_iface(candidate_service_key, 1, "solve", args)
             ),
         );
-        let (Ok(base_val), Ok(cand_val)) = (base_res, cand_res) else {
-            summary.semantic_regressions += 1;
-            continue;
+        let cand_val = match cand_res {
+            Ok(val) => val,
+            Err(_) => {
+                summary.candidate_errors += 1;
+                summary.semantic_regressions += 1;
+                continue;
+            }
         };
-        let base_ans = base_val
-            .get("answer")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
         let cand_ans = cand_val
             .get("answer")
             .and_then(|v| v.as_str())
             .unwrap_or("");
         if !satisfies_domain_invariant(input, cand_ans) {
             summary.semantic_regressions += 1;
-        } else if cand_ans == base_ans {
-            summary.agreed += 1;
-        } else {
-            summary.valid_improvements += 1;
+            continue;
+        }
+        match base_res {
+            Ok(base_val) => {
+                let base_ans = base_val
+                    .get("answer")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if cand_ans == base_ans {
+                    summary.agreed += 1;
+                } else {
+                    summary.valid_improvements += 1;
+                }
+            }
+            Err(_) => {
+                summary.baseline_errors += 1;
+                summary.valid_improvements += 1;
+            }
         }
     }
     Ok(summary)
@@ -492,7 +508,8 @@ fn p95_exceeds_policy(
     policy: &RsiPolicy,
 ) -> bool {
     let Some(base) = baseline else {
-        return false;
+        // Fail-closed: if no baseline calls landed in the canary window, refuse to promote blind.
+        return true;
     };
     let floor = base.p95_us.max(policy.min_baseline_p95_us);
     (candidate.p95_us as f64) > (floor as f64) * policy.max_canary_p95_ratio
@@ -597,7 +614,7 @@ pub async fn run_closed_loop(
     if cand_stats.total_calls < policy.min_canary_calls
         || cand_stats.error_rate > policy.max_canary_error_rate
     {
-        router.promote(&active_version)?;
+        router.set_weight(&active_version, 100)?;
         router.begin_drain("v2-regressed")?;
         router.wait_drained("v2-regressed").await?;
         router.unregister("v2-regressed")?;
@@ -666,7 +683,7 @@ pub async fn run_closed_loop(
     if silent_stats.error_rate <= policy.max_canary_error_rate
         && silent_shadow.semantic_regressions > policy.max_shadow_semantic_regressions
     {
-        router.promote(&active_version)?;
+        router.set_weight(&active_version, 100)?;
         router.begin_drain("v2-silent-wrong")?;
         router.wait_drained("v2-silent-wrong").await?;
         router.unregister("v2-silent-wrong")?;
@@ -790,8 +807,8 @@ pub async fn run_closed_loop(
             shadow_diff: Some(v3_shadow.clone()),
             decision: DecisionKind::Promote,
             reason: format!(
-                "promoted after staging improvement ({}/{}), pre-warmed canary ({} calls, 0 errors, p95={}us), and shadow diff (improvements={}, regressions=0); drained v1 cleanly",
-                v3_eval.passed, v3_eval.total, v3_stats.total_calls, v3_stats.p95_us, v3_shadow.valid_improvements
+                "promoted after staging improvement ({}/{}), pre-warmed canary ({} calls, 0 errors, p95={}us), and shadow diff (improvements={}, regressions={}); drained v1 cleanly",
+                v3_eval.passed, v3_eval.total, v3_stats.total_calls, v3_stats.p95_us, v3_shadow.valid_improvements, v3_shadow.semantic_regressions
             ),
         });
 

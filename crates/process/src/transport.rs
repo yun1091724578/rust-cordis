@@ -196,6 +196,29 @@ struct WriterQueue {
     data: VecDeque<(Option<u64>, Vec<u8>)>,
 }
 
+/// Typed enqueue outcome distinguishing transient backpressure / caller-side protocol limits
+/// (`Overloaded`, worker stays healthy) from fatal pipe closure / control-plane wedging
+/// (`Broken`, worker must be torn down).
+#[derive(Debug, Clone)]
+pub(crate) enum SendFrameError {
+    Overloaded(WireErrorPayload),
+    Broken(WireErrorPayload),
+}
+
+impl SendFrameError {
+    pub(crate) fn into_payload(self) -> WireErrorPayload {
+        match self {
+            Self::Overloaded(err) | Self::Broken(err) => err,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancelDisposition {
+    ExcisedBeforeSend,
+    DispatchedToWorker,
+}
+
 /// Non-blocking, priority-queued NDJSON frame writer backed by a dedicated OS pipe writer thread.
 ///
 /// Callers on Tokio worker threads never execute synchronous `ChildStdin::write_all` syscalls or
@@ -209,7 +232,7 @@ pub(crate) struct FrameWriter {
 }
 
 impl FrameWriter {
-    fn new(max_frame_bytes: usize, error_codes: WireErrorCodes) -> Self {
+    pub(crate) fn new(max_frame_bytes: usize, error_codes: WireErrorCodes) -> Self {
         Self {
             max_frame_bytes,
             error_codes,
@@ -226,20 +249,22 @@ impl FrameWriter {
     pub(crate) fn send_frame(
         &self,
         frame: &HostToWorker,
-    ) -> std::result::Result<(), WireErrorPayload> {
+    ) -> std::result::Result<(), SendFrameError> {
         let mut encoded = serde_json::to_vec(frame).map_err(|e| {
-            WireErrorPayload::protocol_not_executed(
+            SendFrameError::Overloaded(WireErrorPayload::protocol_not_executed(
                 &self.error_codes,
                 format!("failed to encode host wire frame: {e}"),
-            )
+            ))
         })?;
         if encoded.len() > self.max_frame_bytes {
-            return Err(WireErrorPayload::protocol_not_executed(
-                &self.error_codes,
-                format!(
-                    "outbound host wire frame ({} bytes) exceeds max_frame_bytes ({})",
-                    encoded.len(),
-                    self.max_frame_bytes
+            return Err(SendFrameError::Overloaded(
+                WireErrorPayload::protocol_not_executed(
+                    &self.error_codes,
+                    format!(
+                        "outbound host wire frame ({} bytes) exceeds max_frame_bytes ({})",
+                        encoded.len(),
+                        self.max_frame_bytes
+                    ),
                 ),
             ));
         }
@@ -268,7 +293,7 @@ impl FrameWriter {
                     "worker stdin pipe is closed before request dispatch",
                 )
             };
-            return Err(err);
+            return Err(SendFrameError::Broken(err));
         }
         if let Some(target_id) = cancel_target_id {
             // Causal ordering invariant: if `Req(target_id)` is still queued in `guard.data` and
@@ -287,10 +312,10 @@ impl FrameWriter {
         }
         if is_control {
             if guard.control.len() >= WRITER_CONTROL_QUEUE_CAP {
-                return Err(WireErrorPayload::disconnected(
+                return Err(SendFrameError::Broken(WireErrorPayload::disconnected(
                     &self.error_codes,
                     "worker stdin control queue full (worker unresponsive)",
-                ));
+                )));
             }
             guard.queued_bytes = guard.queued_bytes.saturating_add(encoded.len());
             guard.control.push_back(encoded);
@@ -299,16 +324,50 @@ impl FrameWriter {
             if guard.data.len() >= WRITER_DATA_QUEUE_CAP
                 || guard.queued_bytes.saturating_add(encoded.len()) > max_queued_bytes
             {
-                return Err(WireErrorPayload::unavailable(
-                    &self.error_codes,
+                return Err(SendFrameError::Overloaded(WireErrorPayload::new(
+                    self.error_codes.unavailable.clone(),
+                    "capacity",
+                    "not_executed",
+                    "safe",
                     "worker stdin write queue full before request dispatch",
-                ));
+                )));
             }
             guard.queued_bytes = guard.queued_bytes.saturating_add(encoded.len());
             guard.data.push_back((req_id, encoded));
         }
         self.ready.notify_one();
         Ok(())
+    }
+
+    /// Cancel a previously enqueued request: excises it in-place if still buffered in memory
+    /// (`ExcisedBeforeSend`, provably `not_executed`), otherwise enqueues a best-effort `Cancel`
+    /// control frame (`DispatchedToWorker`, `unknown`).
+    pub(crate) fn cancel_request(&self, target_id: u64, reason: String) -> CancelDisposition {
+        let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard
+            .data
+            .iter()
+            .position(|(queued_id, _)| *queued_id == Some(target_id))
+        {
+            if let Some((_, removed)) = guard.data.remove(pos) {
+                guard.queued_bytes = guard.queued_bytes.saturating_sub(removed.len());
+            }
+            return CancelDisposition::ExcisedBeforeSend;
+        }
+        if !guard.closed && guard.control.len() < WRITER_CONTROL_QUEUE_CAP {
+            if let Ok(mut encoded) = serde_json::to_vec(&HostToWorker::Cancel {
+                id: target_id,
+                reason,
+            }) {
+                if encoded.len() <= self.max_frame_bytes {
+                    encoded.push(b'\n');
+                    guard.queued_bytes = guard.queued_bytes.saturating_add(encoded.len());
+                    guard.control.push_back(encoded);
+                    self.ready.notify_one();
+                }
+            }
+        }
+        CancelDisposition::DispatchedToWorker
     }
 
     /// Non-blocking graceful close: drops queued data frames, allows already-enqueued control

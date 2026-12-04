@@ -519,3 +519,125 @@ async fn t3_python_cross_language_worker_smoke() {
 
     app.close().await;
 }
+
+#[tokio::test]
+async fn t3_reused_supervisor_clears_sha256_on_corrupt_restart_and_reports_host_lifecycle_on_shutdown(
+) {
+    let dir = std::env::temp_dir().join(format!(
+        "cordis-t3-p1-reg-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let temp_bin = dir.join(format!("temp_echo{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(echo_worker_bin(), &temp_bin).expect("copy echo_worker");
+    let real_sha = sha256_file_hex(&temp_bin).expect("hash temp_bin");
+
+    let mut spec = WorkerSpec::new(temp_bin.clone(), dir.clone(), default_safe_env_allowlist());
+    spec.expected_sha256 = Some(real_sha.clone());
+    spec.backoff_base = Duration::from_millis(10);
+    spec.backoff_max = Duration::from_millis(20);
+
+    let app = App::new();
+    let traces = Arc::new(Mutex::new(Vec::new()));
+    assert!(app.set_trace_sink(Arc::new(TraceCollector(Arc::clone(&traces)))));
+    let cfg = ProcessServiceConfig::new("t3reuse", 1, spec).with_methods(["echo", "crash"]);
+    app.plugin(
+        Arc::new(ProcessPlugin::new("t3-reuse-plugin", cfg)),
+        Config::Null,
+    )
+    .await
+    .expect("mount t3-reuse-plugin");
+
+    // 1. First call succeeds and attributes to `real_sha`.
+    let ok = app
+        .root
+        .call_iface("t3reuse@1", 1, "echo", json!({ "n": 1 }))
+        .await
+        .expect("first echo");
+    assert_eq!(ok["args"]["n"], 1);
+
+    // 2. Crash the worker, wait for process exit so Windows unlocks the exe, then corrupt it on disk.
+    let _ = app
+        .root
+        .call_iface("t3reuse@1", 1, "crash", json!({}))
+        .await;
+    let svc_val = app.root.require("t3reuse@1").expect("require t3reuse@1");
+    let svc = svc_val
+        .downcast::<ProcessService>()
+        .expect("downcast ProcessService");
+    for _ in 0..50 {
+        if svc.supervisor().current_worker_pid().is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        svc.supervisor().verified_binary_sha256().is_none(),
+        "verified_binary_sha256 must clear once worker is no longer Ready"
+    );
+
+    let mut written = false;
+    for _ in 0..30 {
+        if std::fs::write(&temp_bin, b"corrupted-binary-payload").is_ok() {
+            written = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(written, "failed to overwrite temp_bin after worker exited");
+
+    // 3. Subsequent call fails SHA-256 admission; trace must NOT attribute to stale `real_sha`.
+    let fail_err = app
+        .root
+        .with_correlation("corr-corrupt")
+        .call_iface("t3reuse@1", 1, "echo", json!({ "n": 2 }))
+        .await
+        .unwrap_err();
+    let payload = fail_err
+        .downcast_ref::<ErrorPayload>()
+        .expect("ErrorPayload");
+    assert_eq!(payload.certainty, "not_executed");
+
+    {
+        let rec = traces.lock().unwrap();
+        let first_ok = rec
+            .iter()
+            .find(|r| r.name.as_ref() == "t3reuse@1.echo" && matches!(r.outcome, Outcome::Ok))
+            .expect("first ok trace");
+        assert_eq!(first_ok.variant_sha256.as_deref(), Some(real_sha.as_str()));
+
+        let corrupt_fail = rec
+            .iter()
+            .find(|r| r.correlation_id.as_deref() == Some("corr-corrupt"))
+            .expect("corrupt fail trace");
+        assert!(
+            corrupt_fail.variant_sha256.is_none(),
+            "failed SHA-256 admission on reused supervisor must have variant_sha256 == None: {corrupt_fail:?}"
+        );
+    }
+
+    app.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 4. P2: shutdown() during startup/backoff reports `host_lifecycle`, never `host_cancel`.
+    let mut hang_spec = base_spec(vec!["--bad-proto".to_string()]);
+    hang_spec.backoff_base = Duration::from_secs(5);
+    hang_spec.backoff_max = Duration::from_secs(5);
+    let sup = rust_cordis_process::WorkerSupervisor::new(hang_spec, serde_json::Value::Null);
+    let caller_cancel = CancelToken::new();
+    let sup_clone = Arc::clone(&sup);
+    let caller_clone = caller_cancel.clone();
+    let call_task = tokio::spawn(async move {
+        let _ = sup_clone.ensure_ready(&caller_clone).await;
+        sup_clone.ensure_ready(&caller_clone).await
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    sup.shutdown().await;
+    let err = call_task.await.unwrap().unwrap_err();
+    assert_eq!(err.code, "host_lifecycle", "{err:?}");
+    assert_eq!(err.certainty, "not_executed", "{err:?}");
+}

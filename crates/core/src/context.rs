@@ -241,6 +241,7 @@ pub struct CallContext {
     caller: CallerIdentity,
     correlation_id: Option<Arc<str>>,
     cancel_slot: Arc<CallCancelSlot>,
+    variant_sha256: Arc<std::sync::OnceLock<Arc<str>>>,
 }
 
 impl CallContext {
@@ -256,6 +257,7 @@ impl CallContext {
             },
             correlation_id: None,
             cancel_slot: Arc::new(CallCancelSlot::new(None, None)),
+            variant_sha256: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -316,6 +318,19 @@ impl CallContext {
     /// 零分配快速判断是否已取消（不触发聚合令牌物化）。
     pub fn is_cancelled(&self) -> bool {
         self.cancel_slot.is_cancelled()
+    }
+
+    /// 记录本次调用实际执行者的变体内容哈希（如 T3 worker 二进制的 SHA-256）。
+    ///
+    /// 仅首次写入生效；宿主会在 `TraceRecord::variant_sha256` 中优先采用本次调用的归因，
+    /// 避免重启/热更竞态下误归因到其他代次的实现。
+    pub fn record_variant_sha256(&self, sha: impl Into<Arc<str>>) {
+        let _ = self.variant_sha256.set(sha.into());
+    }
+
+    /// 读取本次调用已记录的变体内容哈希（未记录时为 `None`）。
+    pub fn variant_sha256(&self) -> Option<Arc<str>> {
+        self.variant_sha256.get().cloned()
     }
 }
 
@@ -997,11 +1012,13 @@ impl Context {
             .as_ref()
             .map(|fiber| (fiber.uid(), fiber.name().to_string()));
         let cancel_slot = Arc::new(CallCancelSlot::new(opts.cancel, callee_gen));
+        let call_variant_slot = Arc::new(std::sync::OnceLock::new());
         let call_ctx = CallContext {
             caller_meta,
             caller,
             correlation_id: correlation_id.clone(),
             cancel_slot: cancel_slot.clone(),
+            variant_sha256: Arc::clone(&call_variant_slot),
         };
         let (service, method) = (service.to_string(), method.to_string());
         let store = self.store.clone();
@@ -1041,7 +1058,10 @@ impl Context {
             let record_native = traced && iface.trace_native_calls();
             let result = iface.call(call_ctx, trace_method.clone(), args).await;
             if record_native {
-                let variant_sha256 = iface.variant_sha256();
+                let variant_sha256 = call_variant_slot
+                    .get()
+                    .cloned()
+                    .or_else(|| iface.variant_sha256());
                 let corr = check_correlation.or_else(crate::trace::current_correlation_id);
                 let (callee_uid, callee_plugin) =
                     callee_owner.unwrap_or_else(|| (0, trace_service.clone()));
@@ -1223,11 +1243,13 @@ impl Context {
             .as_ref()
             .map(|fiber| (fiber.uid(), fiber.name().to_string()));
         let cancel_slot = Arc::new(CallCancelSlot::new(opts.cancel, callee_gen));
+        let call_variant_slot = Arc::new(std::sync::OnceLock::new());
         let call_ctx = CallContext {
             caller_meta,
             caller,
             correlation_id: correlation_id.clone(),
             cancel_slot: cancel_slot.clone(),
+            variant_sha256: Arc::clone(&call_variant_slot),
         };
         let record_native = traced && iface.trace_native_calls();
         let (callee_uid, callee_plugin) = callee_owner.unwrap_or_else(|| (0, service.to_string()));
@@ -1268,7 +1290,10 @@ impl Context {
                         callee_uid,
                         callee_plugin: callee_plugin.into_boxed_str(),
                         correlation_id,
-                        variant_sha256: iface.variant_sha256(),
+                        variant_sha256: call_variant_slot
+                            .get()
+                            .cloned()
+                            .or_else(|| iface.variant_sha256()),
                         elapsed: started.elapsed(),
                         outcome,
                     });
@@ -1289,7 +1314,10 @@ impl Context {
                         callee_uid,
                         callee_plugin: callee_plugin.into_boxed_str(),
                         correlation_id,
-                        variant_sha256: iface.variant_sha256(),
+                        variant_sha256: call_variant_slot
+                            .get()
+                            .cloned()
+                            .or_else(|| iface.variant_sha256()),
                         elapsed: started.elapsed(),
                         outcome: crate::trace::Outcome::Err(code.into_owned().into_boxed_str()),
                     });
@@ -1313,7 +1341,10 @@ impl Context {
                             callee_uid,
                             callee_plugin: callee_plugin.into_boxed_str(),
                             correlation_id,
-                            variant_sha256: iface.variant_sha256(),
+                            variant_sha256: call_variant_slot
+                                .get()
+                                .cloned()
+                                .or_else(|| iface.variant_sha256()),
                             elapsed: started.elapsed(),
                             outcome: crate::trace::Outcome::Err(err.code().into()),
                         });
@@ -1327,6 +1358,7 @@ impl Context {
                 struct StreamTraceContext {
                     store: Arc<Store>,
                     iface: Arc<dyn crate::ExternService>,
+                    call_variant_slot: Arc<std::sync::OnceLock<Arc<str>>>,
                     name: String,
                     caller_uid: u64,
                     callee_uid: u64,
@@ -1338,6 +1370,7 @@ impl Context {
                     Some(StreamTraceContext {
                         store: self.store.clone(),
                         iface: Arc::clone(&iface),
+                        call_variant_slot: Arc::clone(&call_variant_slot),
                         name: trace_name.clone(),
                         caller_uid,
                         callee_uid,
@@ -1370,7 +1403,11 @@ impl Context {
                                     callee_uid: ctx.callee_uid,
                                     callee_plugin: ctx.callee_plugin.into_boxed_str(),
                                     correlation_id: ctx.correlation_id,
-                                    variant_sha256: ctx.iface.variant_sha256(),
+                                    variant_sha256: ctx
+                                        .call_variant_slot
+                                        .get()
+                                        .cloned()
+                                        .or_else(|| ctx.iface.variant_sha256()),
                                     elapsed: ctx.started.elapsed(),
                                     outcome,
                                 });
@@ -1456,7 +1493,10 @@ impl Context {
                             callee_uid,
                             callee_plugin: callee_plugin.into_boxed_str(),
                             correlation_id,
-                            variant_sha256: iface.variant_sha256(),
+                            variant_sha256: call_variant_slot
+                                .get()
+                                .cloned()
+                                .or_else(|| iface.variant_sha256()),
                             elapsed: started.elapsed(),
                             outcome: crate::trace::Outcome::Err(stream_err.code().into()),
                         });
