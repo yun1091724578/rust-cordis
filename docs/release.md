@@ -13,6 +13,10 @@
 
 ## 版本摘要
 
+- **`0.2.2`**（待发布）：
+  - **拦截器逆序解退与统一 Span 追踪**：`rust-cordis-core` 仅对实际进入的 `before_call` 拦截器执行逆序 `after_call` 解退，无 `TraceSink` 场景与 `spawn_native_task` 失败分支均保留完整 Span 树与 `LifecycleUnavailable` trace 归因。
+  - **T3 流控信用合并与背压健壮性**：`rust-cordis-process` 新增 `O(1)` 合并的 `FrameWriter::send_stream_credit` 与统一取消/信用清理（`excise_unsent_request_and_clear_credits`）、`call_stream` 信用发送失败无损排空，以及 `worker.rs` 超大错误响应降级。
+  - **Schema SSOT、Volatile 路径对等与架构守卫加固**：`validate_json_schema` 统一前置调用 `validate_json_schema_definition`（对未访问子 schema fail-closed，同时保留 nullable/可选属性合法定义），`WorkerSupervisor::update_config_paths` 统一复用 `cordis_core::validate_volatile_paths` 并支持嵌套点路径原子更新，`DefaultProcessLauncher::supported_capabilities` 与启动前后能力合并保持对称，`xtask arch` 扩展支持 `[target.<cfg>.dependencies]`、子表与 dotted key 守卫。
 - **`0.2.1`**（tag `v0.2.1`，详见 [ADR 0014](adr/0014-carrier-unified-pipeline-span-tree-interceptors-and-t3-parity.md)）：
   - **内核自有 Call Span 树与统一调用管线**：`rust-cordis-core` 新增 `current_call_id`、`enter_call_span`、`scope_call_span`、`CallContext::{call_id, parent_call_id}`，并在 `ScopedTaskFuture`（`Ctx::spawn_scoped`）自动继承父 Span 与 `correlation_id`；`call_iface_with` 与 `call_iface_stream_with` 收口到共享 `prepare_iface_call` 与统一 `CallSettlementGuard`（支持可失败 `spawn_native_task` 所有权交接）；T2 `rust-cordis-host` 移除私有 `CALL_SCOPE` 并统一复用内核 Span 作用域。
   - **Fail-Closed `CallInterceptor` 链**：`App::add_call_interceptor` 支持顺序异步 `before_call`（`Allow` / `AllowWithArgs` / `Deny(ErrorPayload)`，监听 `CancelToken` 即时取消并隔离同步/异步 panic 为 `interceptor_panic`）与逆序 `after_call`（含 Future `drop`/超时兜底）。
