@@ -1,8 +1,9 @@
 //! JSONL trace sinks (sync + bounded async) and attribution helpers for RSI.
 
 use cordis_core::{Outcome, TraceRecord, TraceSink};
+use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -287,6 +288,87 @@ pub fn leaf_errors_by_session(rows: &[Value]) -> HashMap<String, HashMap<String,
     result
 }
 
+/// Per-variant trace attribution keyed by `TraceRecord::variant_sha256`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct VariantAttribution {
+    pub variant_sha256: String,
+    pub total_calls: usize,
+    pub ok_calls: usize,
+    pub err_calls: usize,
+    pub error_rate: f64,
+    pub p95_us: u64,
+    pub sessions: usize,
+    pub error_codes: BTreeMap<String, usize>,
+}
+
+/// Aggregate call outcomes, p95 latency, distinct sessions, and error codes by `variant_sha256`.
+pub fn attribute_by_variant_sha256(rows: &[Value]) -> BTreeMap<String, VariantAttribution> {
+    #[derive(Default)]
+    struct Acc {
+        ok_calls: usize,
+        err_calls: usize,
+        latencies_us: Vec<u64>,
+        sessions: HashSet<String>,
+        error_codes: BTreeMap<String, usize>,
+    }
+
+    let mut grouped: BTreeMap<String, Acc> = BTreeMap::new();
+    for row in rows {
+        if row["kind"] != "call" {
+            continue;
+        }
+        let Some(sha) = row["variant_sha256"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let acc = grouped.entry(sha.to_string()).or_default();
+        if row["status"] == "ok" {
+            acc.ok_calls += 1;
+        } else {
+            acc.err_calls += 1;
+            let code = row["code"].as_str().unwrap_or("unknown").to_string();
+            *acc.error_codes.entry(code).or_default() += 1;
+        }
+        if let Some(us) = row["elapsed_us"].as_u64() {
+            acc.latencies_us.push(us);
+        }
+        if let Some(cid) = row["correlation_id"].as_str().filter(|s| !s.is_empty()) {
+            acc.sessions.insert(cid.to_string());
+        }
+    }
+
+    grouped
+        .into_iter()
+        .map(|(variant_sha256, mut acc)| {
+            let total_calls = acc.ok_calls + acc.err_calls;
+            let error_rate = if total_calls == 0 {
+                0.0
+            } else {
+                acc.err_calls as f64 / total_calls as f64
+            };
+            acc.latencies_us.sort_unstable();
+            let p95_us = if acc.latencies_us.is_empty() {
+                0
+            } else {
+                let idx = (acc.latencies_us.len().saturating_sub(1)).saturating_mul(95) / 100;
+                acc.latencies_us[idx]
+            };
+            (
+                variant_sha256.clone(),
+                VariantAttribution {
+                    variant_sha256,
+                    total_calls,
+                    ok_calls: acc.ok_calls,
+                    err_calls: acc.err_calls,
+                    error_rate,
+                    p95_us,
+                    sessions: acc.sessions.len(),
+                    error_codes: acc.error_codes,
+                },
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,5 +391,35 @@ mod tests {
             "window 必须在下一个任意 marker 处截断且过滤 dropped 摘要行: {p1:?}"
         );
         assert_eq!(p1[0]["name"], json!("in_phase1"));
+    }
+
+    #[test]
+    fn attribute_by_variant_sha256_separates_variants_and_tallies_errors() {
+        let sha_a = "aaaa".repeat(16);
+        let sha_b = "bbbb".repeat(16);
+        let rows = vec![
+            json!({"kind": "call", "variant_sha256": sha_a, "status": "ok", "elapsed_us": 100, "correlation_id": "s1"}),
+            json!({"kind": "call", "variant_sha256": sha_a, "status": "ok", "elapsed_us": 200, "correlation_id": "s2"}),
+            json!({"kind": "call", "variant_sha256": sha_b, "status": "ok", "elapsed_us": 150, "correlation_id": "s3"}),
+            json!({"kind": "call", "variant_sha256": sha_b, "status": "err", "code": "solver.canary_regression", "elapsed_us": 300, "correlation_id": "s4"}),
+            json!({"kind": "call", "status": "ok", "elapsed_us": 50, "correlation_id": "s5"}),
+        ];
+        let attr = attribute_by_variant_sha256(&rows);
+        assert_eq!(attr.len(), 2);
+        let a = &attr[&sha_a];
+        assert_eq!(a.total_calls, 2);
+        assert_eq!(a.err_calls, 0);
+        assert_eq!(a.error_rate, 0.0);
+        assert_eq!(a.sessions, 2);
+        assert!(a.error_codes.is_empty());
+
+        let b = &attr[&sha_b];
+        assert_eq!(b.total_calls, 2);
+        assert_eq!(b.ok_calls, 1);
+        assert_eq!(b.err_calls, 1);
+        assert!((b.error_rate - 0.5).abs() < f64::EPSILON);
+        assert_eq!(b.p95_us, 150);
+        assert_eq!(b.sessions, 2);
+        assert_eq!(b.error_codes.get("solver.canary_regression"), Some(&1));
     }
 }

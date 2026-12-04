@@ -7,4 +7,5 @@ pub mod evaluator;
 pub mod fixtures;
 pub mod router;
 pub mod scenario;
+pub mod t3_loop;
 pub mod trace;

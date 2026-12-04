@@ -14,11 +14,32 @@ path = "src/lib.rs"
 name = "rsi-substrate"
 path = "src/main.rs"
 
+[[bin]]
+name = "rsi-t3-loop"
+path = "src/bin/rsi_t3_loop.rs"
+
+[[bin]]
+name = "t3-worker-v1"
+path = "src/bin/t3_worker_v1.rs"
+
+[[bin]]
+name = "t3-worker-bad-contract"
+path = "src/bin/t3_worker_bad_contract.rs"
+
+[[bin]]
+name = "t3-worker-regressed"
+path = "src/bin/t3_worker_regressed.rs"
+
+[[bin]]
+name = "t3-worker-v3"
+path = "src/bin/t3_worker_v3.rs"
+
 [dependencies]
 cordis-abi = { workspace = true }
 cordis-cli = { workspace = true }
 cordis-core = { workspace = true }
 cordis-host = { workspace = true }
+cordis-process = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }

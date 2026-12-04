@@ -407,6 +407,7 @@ dependencies = [
  "rust-cordis-abi",
  "rust-cordis-core",
  "rust-cordis-host",
+ "rust-cordis-process",
  "serde",
  "serde_json",
  "tokio",
